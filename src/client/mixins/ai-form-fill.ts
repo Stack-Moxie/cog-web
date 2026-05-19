@@ -440,14 +440,11 @@ export class AiFormFillDomHelper {
       try {
         const selector = await this.resolveFieldSelectorByKey(key);
         if (selector) {
-          await this.client.client.evaluate((sel: string) => {
-            const el = document.querySelector(sel) as HTMLInputElement;
-            if (el && 'value' in el) {
-              el.value = '';
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-          }, selector);
+          // Triple-click selects all text, Backspace deletes it — framework-safe clear.
+          try {
+            await (this.client as any)['___currentFrame'].click(selector, { clickCount: 3 });
+            await this.client.client.keyboard.press('Backspace');
+          } catch (_) {}
           await this.client.fillOutField(selector, value);
         } else {
           console.log(`[AI-Step] Override: no field matched key "${key}" on the page — skipping`);
@@ -641,12 +638,6 @@ export class AiFormFillDomHelper {
                     }
                   }
                 }
-                const el = document.querySelector(active) as HTMLInputElement;
-                if (el && 'value' in el && el.type !== 'checkbox' && el.type !== 'radio') {
-                  el.value = '';
-                  el.dispatchEvent(new Event('input', { bubbles: true }));
-                  el.dispatchEvent(new Event('change', { bubbles: true }));
-                }
                 return active;
               }, normalizedSelector);
               if (typeof resolved === 'string' && resolved.length > 0) {
@@ -656,17 +647,19 @@ export class AiFormFillDomHelper {
                 }
               }
             } catch (_) {}
-          } else {
-            try {
-              await this.client.client.evaluate((sel: string) => {
-                const el = document.querySelector(sel) as HTMLInputElement;
-                if (el && 'value' in el && el.type !== 'checkbox' && el.type !== 'radio') {
-                  el.value = '';
-                  el.dispatchEvent(new Event('input', { bubbles: true }));
-                  el.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-              }, activeSelector);
-            } catch (_) {}
+
+            // Clear the field before typing. el.value = '' doesn't work for
+            // React/Vue/Angular controlled inputs because they own the state —
+            // a direct DOM property write is overwritten by the next render.
+            // Triple-click selects all text via a real browser interaction, then
+            // Backspace deletes it; both frameworks and plain inputs handle this
+            // correctly through their keyboard-event pipeline.
+            if (action.inputType !== 'checkbox' && action.inputType !== 'radio') {
+              try {
+                await (this.client as any)['___currentFrame'].click(activeSelector, { clickCount: 3 });
+                await this.client.client.keyboard.press('Backspace');
+              } catch (_) {}
+            }
           }
 
           await this.client.fillOutField(activeSelector, action.value);
