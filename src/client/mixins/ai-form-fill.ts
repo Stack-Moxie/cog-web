@@ -1422,10 +1422,10 @@ export class AiFormFillDomHelper {
       ) as string;
 
       return [
-        'confirmed', "you're all set", 'see you', 'check your email',
+        'confirmed', 'you\'re all set', 'see you', 'check your email',
         'event scheduled', 'meeting booked', 'scheduled', 'booking confirmed',
-        'appointment confirmed', "you're scheduled", 'you are scheduled',
-        "we'll see you", 'your meeting', 'invite sent', 'calendar invite',
+        'appointment confirmed', 'you\'re scheduled', 'you are scheduled',
+        'we\'ll see you', 'your meeting', 'invite sent', 'calendar invite',
         'booking complete', 'all done',
       ].some(p => text.includes(p));
     } catch (_) {
