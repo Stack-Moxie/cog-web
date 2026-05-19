@@ -7,7 +7,7 @@ import 'mocha';
 
 import { Step as ProtoStep, StepDefinition, FieldDefinition, RunStepResponse } from '../../src/proto/cog_pb';
 import { Step } from '../../src/steps/navigate-and-submit-form-with-ai';
-import { AiFormFill, AiFillAction } from '../../src/client/mixins/ai-form-fill';
+import { AiFormFill, AiFillAction, AiFormFillDomHelper } from '../../src/client/mixins/ai-form-fill';
 import { AiFormCache } from '../../src/client/ai-form-cache';
 
 chai.use(sinonChai);
@@ -54,12 +54,13 @@ describe('NavigateAndSubmitFormWithAI', () => {
     cacheGetStub = sinon.stub(AiFormCache.prototype, 'get').resolves(null);
     cacheSetStub = sinon.stub(AiFormCache.prototype, 'set').resolves();
 
-    // Stub sleep so tests don't actually wait for smartScrollPage / revelation sleeps
-    sinon.stub(Step.prototype as any, 'sleep').resolves();
+    // Stub sleep so tests don't actually wait for smartScrollPage / revelation sleeps.
+    // sleep and dismissCookieBanners now live on AiFormFillDomHelper, not the step.
+    sinon.stub(AiFormFillDomHelper.prototype as any, 'sleep').resolves();
 
     // Stub dismissCookieBanners so it doesn't inject extra evaluate() calls into
     // the test-stub sequence (it's covered by its own test section below).
-    sinon.stub(Step.prototype as any, 'dismissCookieBanners').resolves();
+    sinon.stub(AiFormFillDomHelper.prototype as any, 'dismissCookieBanners').resolves();
 
     // Client wrapper: default stubs for the success path
     clientWrapperStub = sinon.stub();
@@ -794,7 +795,7 @@ describe('NavigateAndSubmitFormWithAI', () => {
 
   it('should dismiss OneTrust cookie banner when #onetrust-accept-btn-handler is found', async () => {
     // Un-stub dismissCookieBanners so the real implementation runs in this test.
-    (stepUnderTest as any).dismissCookieBanners.restore();
+    (AiFormFillDomHelper.prototype as any).dismissCookieBanners.restore();
 
     // Simulate the first selector matching (OneTrust).
     clientWrapperStub.client.evaluate = sinon.stub()
@@ -814,7 +815,7 @@ describe('NavigateAndSubmitFormWithAI', () => {
 
   it('should proceed normally when no cookie banner selectors match', async () => {
     // Un-stub dismissCookieBanners so the real implementation runs.
-    (stepUnderTest as any).dismissCookieBanners.restore();
+    (AiFormFillDomHelper.prototype as any).dismissCookieBanners.restore();
 
     // All cookie selector checks return falsy — no banner present.
     // The 9 cookie-selector evaluate calls all get 'false' from .resolves(false) default.
@@ -843,7 +844,9 @@ describe('NavigateAndSubmitFormWithAI', () => {
       `<div>main body</div>\n<!-- IFRAME[/form] -->\n${iframeHtml}`,
     );
 
-    const html = await (stepUnderTest as any).captureFullPageHtml();
+    // captureFullPageHtml now lives on AiFormFillDomHelper
+    const domHelper = new AiFormFillDomHelper(clientWrapperStub);
+    const html = await domHelper.captureFullPageHtml();
 
     expect(html).to.include('main body');
     expect(html).to.include('IFRAME');
