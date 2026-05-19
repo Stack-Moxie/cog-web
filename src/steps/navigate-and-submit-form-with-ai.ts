@@ -197,6 +197,13 @@ export class NavigateAndSubmitFormWithAI extends BaseStep implements StepInterfa
       }
     }
 
+    // ── Step 5b: Reset active frame to main page ──────────────────────────────
+    // Revelation's focusFrame action may have shifted Puppeteer's ___currentFrame
+    // to an iframe (e.g. the AI guessed the form lives in an iframe when it doesn't).
+    // Always reset to the main frame before the fill phase. If the form actually IS
+    // in an iframe the AI's fill actions will include their own focusFrame first.
+    try { await this.client.focusFrame('main'); } catch (_) {}
+
     // ── Step 6: Extract rendered form HTML + structural fingerprint ───────────
     let formHtml = '';
     try {
