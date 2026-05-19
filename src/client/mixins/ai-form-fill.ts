@@ -1168,11 +1168,14 @@ export class AiFormFillDomHelper {
    */
   private async detectSchedulingFollowup(): Promise<SchedulingFollowupType> {
     try {
-      // Check for known cross-origin scheduling iframes first
+      // Check for known cross-origin scheduling iframes first.
+      // NOTE: Only include domains that ALWAYS embed as cross-origin iframes.
+      // Widgets like LeanData render inline in the main DOM (not cross-origin iframes)
+      // and must NOT be listed here, or they will be incorrectly blocked.
       const hasCrossOrigin: boolean = await this.client.client.evaluate(() => {
         const SCHEDULING_DOMAINS = [
           'calendly.com', 'meetings.hubspot.com', 'chilipiper.com', 'savvycal.com',
-          'oncehub.com', 'acuityscheduling.com', 'leandata.com', 'hubspot.com/meetings',
+          'oncehub.com', 'acuityscheduling.com', 'hubspot.com/meetings',
         ];
         return Array.from(document.querySelectorAll('iframe')).some(iframe => {
           const src = iframe.src || '';
