@@ -348,7 +348,16 @@ export class NavigateAndSubmitFormWithAI extends BaseStep implements StepInterfa
         await domHelper.executeFillActions(submitClickActions);
         await domHelper.sleep(1500);
 
-        const outcome = await domHelper.detectSuccess(preSubmitUrl, fieldFillActions.map(a => a.selector));
+        // First quick check — catches URL redirects and instant success messages.
+        let outcome = await domHelper.detectSuccess(preSubmitUrl, fieldFillActions.map(a => a.selector));
+
+        // Scheduling UIs (LeanData, Calendly, etc.) can take 2–5s to render
+        // after the form is submitted. If the first check found nothing, wait
+        // an additional 3s before concluding this attempt failed.
+        if (outcome === 'none') {
+          await domHelper.sleep(3000);
+          outcome = await domHelper.detectSuccess(preSubmitUrl, fieldFillActions.map(a => a.selector));
+        }
 
         if (outcome === 'success') {
           // cache.set temporarily disabled — see Step 7 comment above

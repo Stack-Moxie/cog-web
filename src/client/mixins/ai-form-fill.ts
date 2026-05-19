@@ -1019,33 +1019,43 @@ export class AiFormFillDomHelper {
         const PLACEHOLDER_TEXTS = ['select...', 'please select', '-- select --', '- select -'];
         const unfilled: string[] = [];
 
-        const seenIds = new Set<string>();
-
         const required = Array.from(document.querySelectorAll(
           'input[required], input[aria-required="true"], input.mktoRequired, input.mktoField,' +
           'select[required], select[aria-required="true"], select.mktoRequired,' +
           'textarea[required], textarea[aria-required="true"], textarea.mktoRequired',
         ));
+
+        // Group elements by their ID/name key. When a page embeds both a Marketo
+        // form and an Unbounce wrapper form (or other "ghost" duplicate), both
+        // will have fields with the same ID. A field counts as filled if ANY
+        // visible instance of it has a non-empty value.
+        const byKey = new Map<string, Element[]>();
         for (const el of required) {
           const rect = (el as HTMLElement).getBoundingClientRect();
           if (rect.width === 0 || rect.height === 0) continue;
           if (!(el as HTMLElement).offsetParent) continue;
           if (rect.left < -200 || rect.top < -200) continue;
 
-          const key = (el as HTMLInputElement).id || (el as HTMLInputElement).name || (el as HTMLElement).className;
-          if (key && seenIds.has(key)) continue;
-          if (key) seenIds.add(key);
+          const key = (el as HTMLInputElement).id || (el as HTMLInputElement).name || (el as HTMLElement).className || '?';
+          if (!byKey.has(key)) byKey.set(key, []);
+          byKey.get(key)!.push(el);
+        }
 
-          const tag = el.tagName.toLowerCase();
+        for (const [, els] of Array.from(byKey.entries())) {
+          const first = els[0];
+          const tag = first.tagName.toLowerCase();
           if (tag === 'input' || tag === 'textarea') {
-            const val = (el as HTMLInputElement).value || '';
-            if (val.trim() === '') {
-              unfilled.push(`${tag}[${(el as HTMLInputElement).name || el.id || '?'}]`);
+            const anyFilled = els.some(el => ((el as HTMLInputElement).value || '').trim() !== '');
+            if (!anyFilled) {
+              unfilled.push(`${tag}[${(first as HTMLInputElement).name || first.id || '?'}]`);
             }
           } else if (tag === 'select') {
-            const val = (el as HTMLSelectElement).value;
-            if (!val || PLACEHOLDER_TEXTS.some(p => val.toLowerCase().startsWith(p))) {
-              unfilled.push(`select[${(el as HTMLSelectElement).name || el.id || '?'}]`);
+            const anyFilled = els.some(el => {
+              const val = (el as HTMLSelectElement).value || '';
+              return val.trim() !== '' && !PLACEHOLDER_TEXTS.some(p => val.toLowerCase().startsWith(p));
+            });
+            if (!anyFilled) {
+              unfilled.push(`select[${(first as HTMLSelectElement).name || first.id || '?'}]`);
             }
           }
         }
@@ -1184,25 +1194,48 @@ export class AiFormFillDomHelper {
       }) as boolean;
       if (hasCrossOrigin) return 'cross_origin_iframe';
 
-      // Check for inline scheduling UI
+      // Check for inline scheduling UI — searches both the main frame and any
+      // accessible same-origin iframes (e.g. LeanData renders its calendar
+      // inside a same-origin iframe, making main-frame DOM queries miss it).
       const hasInline: boolean = await this.client.client.evaluate(() => {
         const TIME_PATTERN = /^\d{1,2}:\d{2}\s*(am|pm)?$/i;
-        const isVisible = (el: Element) => {
-          const r = (el as HTMLElement).getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
-        const timeSlots = Array.from(document.querySelectorAll(
-          'button, [role="button"], [role="option"], div[tabindex], li',
-        )).filter(el => TIME_PATTERN.test((el as HTMLElement).innerText?.trim() || '') && isVisible(el));
-
-        if (timeSlots.length >= 2) return true;
-
-        const bodyText = (document.body as HTMLElement).innerText.toLowerCase();
-        return [
+        const SCHEDULING_PHRASES = [
           'select an available time', 'choose a time', 'schedule a call',
           'book a time', 'pick a time', 'select a time', 'choose a date',
           'schedule a meeting', 'book a meeting', 'pick a date',
-        ].some(p => bodyText.includes(p));
+        ];
+
+        function hasTimeSlots(root: Document | Element): boolean {
+          // Scan leaf elements for time-pattern text
+          const slots = Array.from(root.querySelectorAll('*')).filter(el => {
+            if (el.children.length > 0) return false;
+            const text = (el as HTMLElement).innerText?.trim() || '';
+            if (!TIME_PATTERN.test(text)) return false;
+            const r = (el as HTMLElement).getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          });
+          return slots.length >= 2;
+        }
+
+        function hasSchedulingPhrase(root: Document): boolean {
+          const text = (root.body as HTMLElement)?.innerText?.toLowerCase() || '';
+          return SCHEDULING_PHRASES.some(p => text.includes(p));
+        }
+
+        // Main frame check
+        if (hasTimeSlots(document) || hasSchedulingPhrase(document)) return true;
+
+        // Same-origin iframe check (cross-origin iframes throw and are skipped)
+        const iframes = Array.from(document.querySelectorAll('iframe'));
+        for (const iframe of iframes) {
+          try {
+            const doc = (iframe as HTMLIFrameElement).contentDocument;
+            if (!doc || !doc.body) continue;
+            if (hasTimeSlots(doc) || hasSchedulingPhrase(doc)) return true;
+          } catch (_) { /* cross-origin — skip */ }
+        }
+
+        return false;
       }) as boolean;
 
       return hasInline ? 'inline' : 'none';
