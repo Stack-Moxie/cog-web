@@ -330,11 +330,13 @@ export class NavigateAndSubmitFormWithAI extends BaseStep implements StepInterfa
         const submitClickActions = fillActions.filter(a => a.inputType === 'click');
         const fieldFillActions = fillActions.filter(a => a.inputType !== 'click');
 
-        const anyFillFailed = await domHelper.executeFillActions(fieldFillActions);
+        const anyFillFailed = await domHelper.executeFillActions(fieldFillActions, false, fieldOverrides);
 
-        if (Object.keys(fieldOverrides).length > 0) {
-          await domHelper.applyOverridesToPage(fieldOverrides);
-        }
+        // Note: applyOverridesToPage (the DOM-scan safety-net) is intentionally
+        // not called here. Overrides are applied inline by executeFillActions using
+        // the AI's already-resolved selectors, which is more reliable than
+        // re-querying all forms by key name (which can match the wrong field).
+        // The safety-net is kept on AiFormFillDomHelper for use in edge cases.
 
         await domHelper.fillProgressiveFields(aiHelper, messages, fieldOverrides, url);
 

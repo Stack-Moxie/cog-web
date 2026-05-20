@@ -440,19 +440,50 @@ export class AiFormFillDomHelper {
       try {
         const selector = await this.resolveFieldSelectorByKey(key);
         if (selector) {
-          // Triple-click selects all text, Backspace deletes it — framework-safe clear.
+          console.log(`[AI-Step] Override (safety-net): key="${key}" selector="${selector}" value="${value.substring(0, 60)}"`);
           try {
-            await (this.client as any)['___currentFrame'].click(selector, { clickCount: 3 });
-            await this.client.client.keyboard.press('Backspace');
+            await (this.client as any)['___currentFrame'].evaluate((sel: string) => {
+              const el = (document as Document).querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
+              if (!el) return;
+              const proto = el instanceof HTMLTextAreaElement
+                ? window.HTMLTextAreaElement.prototype
+                : window.HTMLInputElement.prototype;
+              const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+              if (nativeSetter) {
+                nativeSetter.call(el, '');
+              } else {
+                el.value = '';
+              }
+            }, selector);
           } catch (_) {}
           await this.client.fillOutField(selector, value);
         } else {
-          console.log(`[AI-Step] Override: no field matched key "${key}" on the page — skipping`);
+          console.log(`[AI-Step] Override (safety-net): no field matched key "${key}" on the page — skipping`);
         }
       } catch (err) {
-        console.log(`[AI-Step] Override fill failed for key "${key}": ${err}`);
+        console.log(`[AI-Step] Override (safety-net) fill failed for key "${key}": ${err}`);
       }
     }
+  }
+
+  /**
+   * Returns the override value for an override key that matches `selector`,
+   * or `undefined` if no override applies.
+   *
+   * Matching is done by normalising both sides to lowercase alphanumeric only
+   * and checking substring containment in either direction. A minimum length
+   * of 3 chars is required on both sides to avoid spurious matches.
+   */
+  private findOverrideValueForSelector(selector: string, overrides: Record<string, string>): string | undefined {
+    const normSel = selector.toLowerCase().replace(/[^a-z0-9]/g, '');
+    for (const [key, value] of Object.entries(overrides)) {
+      const normKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (normKey.length >= 3 && normSel.length >= 3 &&
+          (normSel.includes(normKey) || normKey.includes(normSel))) {
+        return value;
+      }
+    }
+    return undefined;
   }
 
   private async resolveFieldSelectorByKey(key: string): Promise<string | null> {
@@ -497,7 +528,7 @@ export class AiFormFillDomHelper {
    *                      When false (default), "click" is treated as a form submit.
    * @returns             True if any action threw an error (reveal phase only), false if all succeeded.
    */
-  async executeFillActions(actions: AiFillAction[], isRevealPhase: boolean = false): Promise<boolean> {
+  async executeFillActions(actions: AiFillAction[], isRevealPhase: boolean = false, overrides?: Record<string, string>): Promise<boolean> {
     let anyFailed = false;
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
@@ -648,21 +679,47 @@ export class AiFormFillDomHelper {
               }
             } catch (_) {}
 
-            // Clear the field before typing. el.value = '' doesn't work for
-            // React/Vue/Angular controlled inputs because they own the state —
-            // a direct DOM property write is overwritten by the next render.
-            // Triple-click selects all text via a real browser interaction, then
-            // Backspace deletes it; both frameworks and plain inputs handle this
-            // correctly through their keyboard-event pipeline.
+            // Clear the field before typing. el.value = '' is intercepted by
+            // React's controlled-input shim and has no effect. The native property
+            // setter (accessed directly on HTMLInputElement.prototype) bypasses
+            // React's override and clears the raw DOM value. We intentionally do
+            // NOT dispatch input/change events here — doing so on the empty value
+            // triggers Marketo (and similar form JS) to reset field state. The
+            // subsequent fillOutField keyboard events are sufficient for both plain
+            // HTML inputs and React/Mantine controlled inputs to accept the new value.
             if (action.inputType !== 'checkbox' && action.inputType !== 'radio') {
               try {
-                await (this.client as any)['___currentFrame'].click(activeSelector, { clickCount: 3 });
-                await this.client.client.keyboard.press('Backspace');
+                await (this.client as any)['___currentFrame'].evaluate((sel: string) => {
+                  const el = (document as Document).querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
+                  if (!el) return;
+                  const proto = el instanceof HTMLTextAreaElement
+                    ? window.HTMLTextAreaElement.prototype
+                    : window.HTMLInputElement.prototype;
+                  const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                  if (nativeSetter) {
+                    nativeSetter.call(el, '');
+                  } else {
+                    el.value = '';
+                  }
+                }, activeSelector);
               } catch (_) {}
             }
           }
 
-          await this.client.fillOutField(activeSelector, action.value);
+          // Apply fieldOverride for this selector if one matches, so the correct
+          // value is used even when the AI generates a different value. We use the
+          // AI's already-resolved selector (activeSelector) to find the match,
+          // which is more reliable than re-querying all forms by key name.
+          let fillValue = action.value;
+          if (!isRevealPhase && overrides && Object.keys(overrides).length > 0) {
+            const overrideVal = this.findOverrideValueForSelector(activeSelector, overrides);
+            if (overrideVal !== undefined) {
+              console.log(`[AI-Step] [fill] override applied: "${activeSelector}" → "${overrideVal.substring(0, 60)}"`);
+              fillValue = overrideVal;
+            }
+          }
+
+          await this.client.fillOutField(activeSelector, fillValue);
 
           if (action.inputType === 'select') {
             try {
@@ -823,7 +880,7 @@ export class AiFormFillDomHelper {
       if (extraActions.length === 0) break;
 
       console.log(`[AI-Step] Progressive scan: filling ${extraActions.length} additional field(s)`);
-      await this.executeFillActions(extraActions);
+      await this.executeFillActions(extraActions, false, fieldOverrides);
 
       await this.fillEmptyRequiredSelects(fieldOverrides);
       await this.fillEmptyRequiredInputs(fieldOverrides);
@@ -1095,6 +1152,7 @@ export class AiFormFillDomHelper {
   async detectSuccess(preSubmitUrl: string, filledSelectors: string[] = []): Promise<SubmitOutcome> {
     try {
       const currentUrl = await this.client.client.url();
+      console.log(`[AI-Step] detectSuccess: url="${currentUrl.substring(0, 80)}" preUrl="${preSubmitUrl.substring(0, 80)}"`);
       if (currentUrl !== preSubmitUrl) return 'success';
 
       const hasSuccessMessage: boolean = await this.client.client.evaluate(() => {
@@ -1117,10 +1175,12 @@ export class AiFormFillDomHelper {
 
       // Check whether a scheduling follow-up appeared in-page
       const schedulingType = await this.detectSchedulingFollowup();
+      console.log(`[AI-Step] detectSuccess: schedulingType="${schedulingType}"`);
       if (schedulingType !== 'none') return 'scheduling_required';
 
       return 'none';
-    } catch (_) {
+    } catch (err) {
+      console.log(`[AI-Step] detectSuccess threw: ${err}`);
       return 'none';
     }
   }
@@ -1190,7 +1250,7 @@ export class AiFormFillDomHelper {
       // Check for inline scheduling UI — searches both the main frame and any
       // accessible same-origin iframes (e.g. LeanData renders its calendar
       // inside a same-origin iframe, making main-frame DOM queries miss it).
-      const hasInline: boolean = await this.client.client.evaluate(() => {
+      const result = await this.client.client.evaluate(() => {
         const TIME_PATTERN = /^\d{1,2}:\d{2}\s*(am|pm)?$/i;
         const SCHEDULING_PHRASES = [
           'select an available time', 'choose a time', 'schedule a call',
@@ -1198,16 +1258,15 @@ export class AiFormFillDomHelper {
           'schedule a meeting', 'book a meeting', 'pick a date',
         ];
 
-        function hasTimeSlots(root: Document | Element): boolean {
-          // Scan leaf elements for time-pattern text
-          const slots = Array.from(root.querySelectorAll('*')).filter(el => {
-            if (el.children.length > 0) return false;
+        function findTimeSlots(root: Document | Element): string[] {
+          // Scan ALL elements (not just leaves) for time-pattern text, to be
+          // robust to accessibility spans or wrapper elements around the text.
+          return Array.from(root.querySelectorAll('*')).filter(el => {
             const text = (el as HTMLElement).innerText?.trim() || '';
             if (!TIME_PATTERN.test(text)) return false;
             const r = (el as HTMLElement).getBoundingClientRect();
             return r.width > 0 && r.height > 0;
-          });
-          return slots.length >= 2;
+          }).map(el => (el as HTMLElement).innerText?.trim() || '');
         }
 
         function hasSchedulingPhrase(root: Document): boolean {
@@ -1215,24 +1274,37 @@ export class AiFormFillDomHelper {
           return SCHEDULING_PHRASES.some(p => text.includes(p));
         }
 
-        // Main frame check
-        if (hasTimeSlots(document) || hasSchedulingPhrase(document)) return true;
+        // Main frame check — return diagnostic info
+        const mainSlots = findTimeSlots(document);
+        const mainPhrase = hasSchedulingPhrase(document);
 
         // Same-origin iframe check (cross-origin iframes throw and are skipped)
         const iframes = Array.from(document.querySelectorAll('iframe'));
+        const iframeResults: string[] = [];
         for (const iframe of iframes) {
           try {
             const doc = (iframe as HTMLIFrameElement).contentDocument;
             if (!doc || !doc.body) continue;
-            if (hasTimeSlots(doc) || hasSchedulingPhrase(doc)) return true;
+            const slots = findTimeSlots(doc);
+            const phrase = hasSchedulingPhrase(doc);
+            if (slots.length > 0 || phrase) {
+              iframeResults.push(`iframe[src=${iframe.src.substring(0, 60)}] slots=${slots.length} phrase=${phrase}`);
+            }
+            if (slots.length >= 2 || phrase) return { found: true, info: `iframe: slots=${JSON.stringify(slots.slice(0, 3))}` };
           } catch (_) { /* cross-origin — skip */ }
         }
 
-        return false;
-      }) as boolean;
+        if (mainSlots.length >= 2 || mainPhrase) {
+          return { found: true, info: `main: slots=${JSON.stringify(mainSlots.slice(0, 3))} phrase=${mainPhrase}` };
+        }
 
-      return hasInline ? 'inline' : 'none';
-    } catch (_) {
+        return { found: false, info: `main: slots=${mainSlots.length} phrase=${mainPhrase} iframes=[${iframeResults.join(', ')}]` };
+      }) as { found: boolean; info: string };
+
+      console.log(`[AI-Step] detectSchedulingFollowup: ${result.info}`);
+      return result.found ? 'inline' : 'none';
+    } catch (err) {
+      console.log(`[AI-Step] detectSchedulingFollowup threw: ${err}`);
       return 'none';
     }
   }
