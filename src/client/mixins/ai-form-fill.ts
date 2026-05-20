@@ -13,6 +13,24 @@ export interface AiFillResult {
   messages: any[];
 }
 
+/** Detected scheduling follow-up type after form submission. */
+export type SchedulingFollowupType = 'none' | 'inline' | 'cross_origin_iframe';
+
+/**
+ * Outcome of a detectSuccess call.
+ *  - 'none'                  No submission success detected yet.
+ *  - 'success'               Form was submitted and a confirmation was detected.
+ *  - 'scheduling_required'   Form submitted and a scheduling follow-up UI appeared.
+ */
+export type SubmitOutcome = 'none' | 'success' | 'scheduling_required';
+
+/** Result of handleSchedulingFollowup. */
+export interface SchedulingResult {
+  success: boolean;
+  slotText?: string;
+  errorMessage?: string;
+}
+
 const REVEAL_SYSTEM_PROMPT = `You are a web automation assistant. Your only job is to return the NEXT set of actions needed to make the main fillable form visible and fully loaded, based on the user's instructions and the current page state.
 
 Return ONLY a valid JSON array — no markdown fences, no explanation, just the array:
@@ -270,6 +288,1249 @@ export class AiFormFill {
     } catch (parseErr) {
       console.log(`[AiFormFill] Failed to parse AI response as JSON: ${stripped.substring(0, 500)}`);
       throw parseErr;
+    }
+  }
+}
+
+// ── DOM helper ────────────────────────────────────────────────────────────────
+
+/**
+ * Puppeteer-based DOM interaction helpers for AI form filling.
+ * Accepts a Puppeteer client wrapper and provides all the DOM manipulation,
+ * detection, and scheduling follow-up methods used by the form-fill step.
+ * Keeping these here (rather than in the step class) keeps the step file focused
+ * on orchestration and proto wiring.
+ */
+export class AiFormFillDomHelper {
+  constructor(private readonly client: any) {}
+
+  // ── Utilities ────────────────────────────────────────────────────────────
+
+  sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async safeCapture(): Promise<any> {
+    try {
+      return await this.client.safeScreenshot({ type: 'jpeg', encoding: 'binary', quality: 60 });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async safeCaptureBase64(): Promise<string> {
+    try {
+      return (await this.client.safeScreenshot({ type: 'jpeg', encoding: 'base64', quality: 60 })) as string;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async safeGetUrl(): Promise<string> {
+    try {
+      return await this.client.client.url();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // ── Cookie banners ────────────────────────────────────────────────────────
+
+  /**
+   * Attempts to dismiss cookie/privacy consent banners by clicking common
+   * "Accept All" / "Accept" buttons that various consent management platforms
+   * (OneTrust, Cookiebot, TrustArc, etc.) place on enterprise websites.
+   * Runs silently — any failure is non-fatal.
+   */
+  async dismissCookieBanners(): Promise<void> {
+    const ACCEPT_SELECTORS = [
+      '#onetrust-accept-btn-handler',         // OneTrust (most common on enterprise/pharma sites)
+      '#accept-recommended-btn-handler',       // OneTrust alternate
+      '.js-accept-recommended-btn-handler',    // OneTrust class-based
+      '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll', // Cookiebot
+      '#cookie-accept',
+      '#cookieAccept',
+      '.js-cookie-accept',
+      'button[data-consent-action="accept"]',
+      'button[data-action="accept-all"]',
+    ];
+    for (const sel of ACCEPT_SELECTORS) {
+      try {
+        const clicked = await this.client.client.evaluate((s: string) => {
+          const el = document.querySelector(s) as HTMLElement | null;
+          if (el && el.offsetParent !== null) {
+            el.click();
+            return s;
+          }
+          return false;
+        }, sel);
+        if (clicked) {
+          console.log(`[AI-Step] Dismissed cookie banner via "${sel}"`);
+          await this.sleep(500);
+          break;
+        }
+      } catch (_) {}
+    }
+  }
+
+  // ── HTML capture ──────────────────────────────────────────────────────────
+
+  /**
+   * Captures page HTML for the AI, preferring the main content element and
+   * appending same-origin iframe contents.
+   *
+   * Strategy:
+   *  1. Semantic main content element (<main>, [role="main"], etc.)
+   *  2. Element at center of viewport, walked up to a section-level container.
+   *  3. Full document.body fallback.
+   *
+   * Same-origin iframe contents are appended in all cases.
+   */
+  async captureFullPageHtml(): Promise<string> {
+    return (await this.client.client.evaluate(() => {
+      function appendIframes(base: string): string {
+        const iframes = Array.from(document.querySelectorAll('iframe'));
+        for (const iframe of iframes) {
+          try {
+            const doc = (iframe as HTMLIFrameElement).contentDocument;
+            if (doc && doc.body) {
+              const src = iframe.getAttribute('src') || iframe.id || 'unnamed';
+              base += `\n<!-- IFRAME[${src}] -->\n${doc.body.innerHTML}`;
+            }
+          } catch (_) { /* cross-origin — skip */ }
+        }
+        return base;
+      }
+
+      // Strategy 1: semantic main content element
+      const mainEl = document.querySelector('main, [role="main"], #main-content, #content, .main-content');
+      if (mainEl) {
+        return appendIframes((mainEl as HTMLElement).innerHTML);
+      }
+
+      // Strategy 2: element at center of the current viewport
+      const centerEl = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+      if (centerEl && centerEl !== document.body && centerEl !== document.documentElement) {
+        let container: Element | null = centerEl;
+        while (container && container !== document.body) {
+          const tag = container.tagName.toLowerCase();
+          const height = (container as HTMLElement).offsetHeight;
+          if (['section', 'article', 'main', 'form'].includes(tag) || height > window.innerHeight * 0.4) {
+            return appendIframes((container as HTMLElement).innerHTML);
+          }
+          container = container.parentElement;
+        }
+      }
+
+      // Strategy 3: full body fallback
+      return appendIframes(document.body.innerHTML);
+    })) as string;
+  }
+
+  // ── Field override application ─────────────────────────────────────────────
+
+  /**
+   * For each override key, finds the matching form field on the live page via
+   * DOM inspection (checking name, id, placeholder, and label text) and
+   * re-fills it with the override value. Called after AI fill actions to
+   * ensure caller-specified values always win.
+   */
+  async applyOverridesToPage(overrides: Record<string, string>): Promise<void> {
+    for (const [key, value] of Object.entries(overrides)) {
+      try {
+        const selector = await this.resolveFieldSelectorByKey(key);
+        if (selector) {
+          console.log(`[AI-Step] Override (safety-net): key="${key}" selector="${selector}" value="${value.substring(0, 60)}"`);
+          try {
+            await (this.client as any)['___currentFrame'].evaluate((sel: string) => {
+              const el = (document as Document).querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
+              if (!el) return;
+              const proto = el instanceof HTMLTextAreaElement
+                ? window.HTMLTextAreaElement.prototype
+                : window.HTMLInputElement.prototype;
+              const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+              if (nativeSetter) {
+                nativeSetter.call(el, '');
+              } else {
+                el.value = '';
+              }
+            }, selector);
+          } catch (_) {}
+          await this.client.fillOutField(selector, value);
+        } else {
+          console.log(`[AI-Step] Override (safety-net): no field matched key "${key}" on the page — skipping`);
+        }
+      } catch (err) {
+        console.log(`[AI-Step] Override (safety-net) fill failed for key "${key}": ${err}`);
+      }
+    }
+  }
+
+  /**
+   * Returns the override value for an override key that matches `selector`,
+   * or `undefined` if no override applies.
+   *
+   * Matching is done by normalising both sides to lowercase alphanumeric only
+   * and checking substring containment in either direction. A minimum length
+   * of 3 chars is required on both sides to avoid spurious matches.
+   */
+  private findOverrideValueForSelector(selector: string, overrides: Record<string, string>): string | undefined {
+    const normSel = selector.toLowerCase().replace(/[^a-z0-9]/g, '');
+    for (const [key, value] of Object.entries(overrides)) {
+      const normKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (normKey.length >= 3 && normSel.length >= 3 &&
+          (normSel.includes(normKey) || normKey.includes(normSel))) {
+        return value;
+      }
+    }
+    return undefined;
+  }
+
+  private async resolveFieldSelectorByKey(key: string): Promise<string | null> {
+    const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+    return await this.client.client.evaluate((normKey: string) => {
+      const norm = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const matches = (a: string) => !!a && (a === normKey || a.includes(normKey) || normKey.includes(a));
+      const fields = Array.from(
+        document.querySelectorAll('form input:not([type="hidden"]), form select, form textarea'),
+      ) as HTMLInputElement[];
+
+      for (const el of fields) {
+        let labelText = '';
+        if (el.id) {
+          const label = document.querySelector(`label[for="${el.id}"]`);
+          if (label) labelText = norm(label.textContent || '');
+        }
+
+        if (
+          matches(norm(el.name)) ||
+          matches(norm(el.id)) ||
+          matches(norm((el as any).placeholder || '')) ||
+          matches(labelText)
+        ) {
+          if (el.name) return `[name="${el.name}"]`;
+          if (el.id) return `#${el.id}`;
+        }
+      }
+      return null;
+    }, normalizedKey) as string | null;
+  }
+
+  // ── Fill action execution ─────────────────────────────────────────────────
+
+  /**
+   * Executes a list of fill/reveal actions in order.
+   *
+   * @param actions       The actions to execute.
+   * @param isRevealPhase When true, "click" actions use clickElement (non-submit clicks
+   *                      that reveal or navigate to a form), and errors are swallowed
+   *                      so that a failed reveal step doesn't abort the whole run.
+   *                      When false (default), "click" is treated as a form submit.
+   * @returns             True if any action threw an error (reveal phase only), false if all succeeded.
+   */
+  async executeFillActions(actions: AiFillAction[], isRevealPhase: boolean = false, overrides?: Record<string, string>): Promise<boolean> {
+    let anyFailed = false;
+    for (let i = 0; i < actions.length; i++) {
+      const action = actions[i];
+      const phase = isRevealPhase ? 'reveal' : 'fill';
+      console.log(`[AI-Step] [${phase}] action ${i + 1}/${actions.length}: type=${action.inputType} selector="${action.selector}" value="${action.value}"${action.waitAfter ? ` waitAfter=${action.waitAfter}` : ''}`);
+      try {
+        if (action.inputType === 'selectCustomDropdown') {
+          await this.selectCustomDropdown(action.selector, action.value);
+        } else if (action.inputType === 'focusFrame') {
+          await this.client.focusFrame(action.selector);
+        } else if (action.inputType === 'scroll') {
+          try {
+            await this.client.client.evaluate((sel: string) => {
+              const el = document.querySelector(sel);
+              if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }, action.selector);
+          } catch (_) {}
+          await this.sleep(500);
+        } else if (action.inputType === 'click') {
+          if (isRevealPhase) {
+            try {
+              await this.client.client.evaluate((sel: string) => {
+                const el = document.querySelector(sel);
+                if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              }, action.selector);
+              await this.sleep(600);
+            } catch (_) {}
+            await this.client.clickElement(action.selector);
+          } else {
+            // Form-submit click. If the primary selector fails, try well-known fallback selectors.
+            try {
+              await this.client.submitFormByClickingButton(action.selector);
+            } catch (clickErr) {
+              const FALLBACK_SUBMIT_SELECTORS = [
+                'form[id] .mktoButton',
+                'form .mktoButton',
+                'form [type="submit"]',
+              ];
+              let fallbackUsed = false;
+              for (const fb of FALLBACK_SUBMIT_SELECTORS) {
+                if (fb === action.selector) continue;
+                try {
+                  const exists = await this.client.client.evaluate(
+                    (sel: string) => !!document.querySelector(sel), fb,
+                  ) as boolean;
+                  if (exists) {
+                    console.log(`[AI-Step] Primary click failed — trying fallback submit: "${fb}"`);
+                    await this.client.submitFormByClickingButton(fb);
+                    fallbackUsed = true;
+                    break;
+                  }
+                } catch (_) {}
+              }
+              if (!fallbackUsed) throw clickErr;
+            }
+          }
+        } else {
+          // text / select / checkbox / radio
+          const normalizedSelector = isRevealPhase
+            ? action.selector.replace(/\s+option(\[.*?\])?$/i, '').trim()
+            : action.selector;
+
+          let activeSelector = normalizedSelector;
+
+          if (action.inputType === 'select') {
+            try {
+              const selectState = await this.client.client.evaluate((sel: string, targetVal: string) => {
+                let resolved = sel;
+                const all = Array.from(document.querySelectorAll(sel));
+                if (all.length > 1) {
+                  for (let idx = 0; idx < all.length; idx++) {
+                    const r = (all[idx] as HTMLElement).getBoundingClientRect();
+                    const cs = window.getComputedStyle(all[idx] as HTMLElement);
+                    if (
+                      r.left > -200 && r.top > -200 && r.width > 0 &&
+                      cs.visibility !== 'hidden' && cs.display !== 'none'
+                    ) {
+                      const form = (all[idx] as HTMLElement).closest('form[id]') as HTMLElement | null;
+                      if (form && form.id) resolved = '#' + CSS.escape(form.id) + ' ' + sel;
+                      break;
+                    }
+                  }
+                }
+                const el = document.querySelector(resolved) as HTMLSelectElement | null;
+                if (!el) return { resolved, currentVal: null as string | null, optionExists: false };
+                const currentVal = el.value;
+                const tl = targetVal.toLowerCase();
+                const optionExists = Array.from(el.options).some(
+                  o => o.value.toLowerCase() === tl || o.text.trim().toLowerCase() === tl,
+                );
+                return { resolved, currentVal, optionExists };
+              }, normalizedSelector, action.value);
+
+              if (selectState && typeof selectState === 'object') {
+                const resolved = (selectState as any).resolved;
+                if (typeof resolved === 'string' && resolved.length > 0) {
+                  activeSelector = resolved;
+                  if (activeSelector !== normalizedSelector) {
+                    console.log(`[AI-Step] [${phase}] Ghost form: resolved "${normalizedSelector}" → "${activeSelector}"`);
+                  }
+                }
+              }
+
+              if (selectState && (selectState as any).currentVal !== null && (selectState as any).currentVal?.toLowerCase() === action.value.toLowerCase()) {
+                console.log(`[AI-Step] [${phase}] Skipping select "${activeSelector}" — already "${(selectState as any).currentVal}"`);
+                if (action.waitAfter && action.waitAfter > 0) await this.sleep(action.waitAfter);
+                continue;
+              }
+
+              if (selectState && !(selectState as any).optionExists) {
+                const cv = (selectState as any).currentVal;
+                if (cv && cv !== '' && cv.toLowerCase() !== 'select...') {
+                  console.log(`[AI-Step] [${phase}] Skipping select "${activeSelector}" — option "${action.value}" not found (keeping "${cv}")`);
+                } else {
+                  console.log(`[AI-Step] [${phase}] Skipping select "${activeSelector}" — option "${action.value}" not in DOM`);
+                }
+                continue;
+              }
+            } catch (_) {}
+          }
+
+          if (action.inputType !== 'select') {
+            try {
+              const resolved = await this.client.client.evaluate((sel: string) => {
+                let active = sel;
+                const all = Array.from(document.querySelectorAll(sel));
+                if (all.length > 1) {
+                  for (let idx = 0; idx < all.length; idx++) {
+                    const r = (all[idx] as HTMLElement).getBoundingClientRect();
+                    const cs = window.getComputedStyle(all[idx] as HTMLElement);
+                    if (
+                      r.left > -200 && r.top > -200 && r.width > 0 &&
+                      cs.visibility !== 'hidden' && cs.display !== 'none'
+                    ) {
+                      const form = (all[idx] as HTMLElement).closest('form[id]') as HTMLElement | null;
+                      if (form && form.id) active = '#' + CSS.escape(form.id) + ' ' + sel;
+                      break;
+                    }
+                  }
+                }
+                return active;
+              }, normalizedSelector);
+              if (typeof resolved === 'string' && resolved.length > 0) {
+                activeSelector = resolved;
+                if (activeSelector !== normalizedSelector) {
+                  console.log(`[AI-Step] [${phase}] Ghost form: resolved "${normalizedSelector}" → "${activeSelector}"`);
+                }
+              }
+            } catch (_) {}
+
+            // Clear the field before typing. el.value = '' is intercepted by
+            // React's controlled-input shim and has no effect. The native property
+            // setter (accessed directly on HTMLInputElement.prototype) bypasses
+            // React's override and clears the raw DOM value. We intentionally do
+            // NOT dispatch input/change events here — doing so on the empty value
+            // triggers Marketo (and similar form JS) to reset field state. The
+            // subsequent fillOutField keyboard events are sufficient for both plain
+            // HTML inputs and React/Mantine controlled inputs to accept the new value.
+            if (action.inputType !== 'checkbox' && action.inputType !== 'radio') {
+              try {
+                await (this.client as any)['___currentFrame'].evaluate((sel: string) => {
+                  const el = (document as Document).querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
+                  if (!el) return;
+                  const proto = el instanceof HTMLTextAreaElement
+                    ? window.HTMLTextAreaElement.prototype
+                    : window.HTMLInputElement.prototype;
+                  const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                  if (nativeSetter) {
+                    nativeSetter.call(el, '');
+                  } else {
+                    el.value = '';
+                  }
+                }, activeSelector);
+              } catch (_) {}
+            }
+          }
+
+          // Apply fieldOverride for this selector if one matches, so the correct
+          // value is used even when the AI generates a different value. We use the
+          // AI's already-resolved selector (activeSelector) to find the match,
+          // which is more reliable than re-querying all forms by key name.
+          let fillValue = action.value;
+          if (!isRevealPhase && overrides && Object.keys(overrides).length > 0) {
+            const overrideVal = this.findOverrideValueForSelector(activeSelector, overrides);
+            if (overrideVal !== undefined) {
+              console.log(`[AI-Step] [fill] override applied: "${activeSelector}" → "${overrideVal.substring(0, 60)}"`);
+              fillValue = overrideVal;
+            }
+          }
+
+          await this.client.fillOutField(activeSelector, fillValue);
+
+          if (action.inputType === 'select') {
+            try {
+              const domVal = await this.client.client.evaluate((sel: string) => {
+                const el = document.querySelector(sel) as HTMLSelectElement | null;
+                return el ? el.value : '__NOT_FOUND__';
+              }, activeSelector);
+              console.log(`[AI-Step] [${phase}] select post-fill: "${activeSelector}" → DOM value="${domVal}"`);
+            } catch (_) {}
+          }
+        }
+
+        if (action.waitAfter && action.waitAfter > 0) {
+          await this.sleep(action.waitAfter);
+        }
+      } catch (actionErr) {
+        if (action.inputType === 'click' && !isRevealPhase) {
+          console.log(`[AI-Step] Click action threw (may be a navigation race) — selector="${action.selector}": ${actionErr.toString()}`);
+        } else if (isRevealPhase) {
+          anyFailed = true;
+          console.log(`[AI-Step] Reveal action failed (non-fatal) — type=${action.inputType} selector="${action.selector}": ${actionErr.toString()}`);
+        } else {
+          anyFailed = true;
+          console.log(`[AI-Step] Fill action failed (continuing) — selector="${action.selector}" inputType=${action.inputType}: ${actionErr.toString()}`);
+        }
+      }
+    }
+    return anyFailed;
+  }
+
+  private async selectCustomDropdown(triggerSelector: string, optionText: string): Promise<void> {
+    try {
+      await this.client.client.evaluate((sel: string) => {
+        const el = document.querySelector(sel);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, triggerSelector);
+      await this.sleep(500);
+    } catch (_) {}
+
+    await this.client.client.evaluate((sel: string) => {
+      const el = document.querySelector(sel);
+      if (!el) throw new Error(`Custom dropdown trigger not found: ${sel}`);
+      (el as HTMLElement).click();
+    }, triggerSelector);
+
+    await this.sleep(1000);
+
+    const clicked = await this.client.client.evaluate((sel: string, text: string) => {
+      const isVisible = (el: Element) => !!(el as HTMLElement).offsetParent;
+
+      const container = document.querySelector(sel);
+      if (container) {
+        const inContainer = Array.from(container.querySelectorAll('*'));
+        const t1 = inContainer.find(el => el.children.length === 0 && el.textContent?.trim() === text && isVisible(el));
+        if (t1) { (t1 as HTMLElement).click(); return true; }
+      }
+
+      const ariaTargets = Array.from(document.querySelectorAll(
+        'li, [role="option"], [role="menuitem"], [role="listitem"], [role="treeitem"]',
+      ));
+      const t2 = ariaTargets.find(el => el.textContent?.trim() === text && isVisible(el));
+      if (t2) { (t2 as HTMLElement).click(); return true; }
+
+      const allLeaves = Array.from(document.querySelectorAll('*')).filter(
+        el => el.children.length === 0 && el.textContent?.trim() === text && isVisible(el),
+      );
+      if (allLeaves.length > 0) { (allLeaves[0] as HTMLElement).click(); return true; }
+
+      return false;
+    }, triggerSelector, optionText) as boolean;
+
+    if (!clicked) {
+      throw new Error(`Could not find visible option with text "${optionText}" after clicking ${triggerSelector}`);
+    }
+  }
+
+  // ── Progressive fill ──────────────────────────────────────────────────────
+
+  /**
+   * After the main fill actions run, some forms reveal additional required fields
+   * only after certain selections are made (progressive/conditional disclosure).
+   * This method waits briefly, then re-snapshots the form and fills any newly-
+   * visible required fields that are still empty — up to MAX_PROGRESSIVE_ROUNDS.
+   */
+  async fillProgressiveFields(
+    aiHelper: AiFormFill,
+    messages: any[],
+    fieldOverrides: Record<string, string>,
+    url: string,
+  ): Promise<void> {
+    const MAX_PROGRESSIVE_ROUNDS = 2;
+    for (let round = 0; round < MAX_PROGRESSIVE_ROUNDS; round++) {
+      await this.sleep(2000);
+
+      const { empty: hasEmpty } = await this.hasUnfilledRequiredFields();
+      if (!hasEmpty) break;
+
+      await this.fillEmptyRequiredSelects(fieldOverrides);
+      await this.fillEmptyRequiredInputs(fieldOverrides);
+
+      const { empty: stillEmpty } = await this.hasUnfilledRequiredFields();
+      if (!stillEmpty) break;
+
+      const progressScreenshot = await this.safeCaptureBase64();
+
+      let progressHtml = '';
+      try {
+        progressHtml = await this.client.client.evaluate(() => {
+          function stripStyles(el: Element): Element {
+            const clone = el.cloneNode(true) as Element;
+            clone.querySelectorAll('style').forEach(s => s.remove());
+            return clone;
+          }
+
+          // Use only the last visible <form> to avoid stale Marketo form instances
+          const forms = Array.from(document.querySelectorAll('form'));
+          const visibleForms = forms.filter(f => {
+            const rect = (f as HTMLElement).getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && (f as HTMLElement).offsetParent !== null;
+          });
+          if (visibleForms.length > 0) {
+            return stripStyles(visibleForms[visibleForms.length - 1]).outerHTML;
+          }
+          return document.body.innerHTML;
+        }) as string;
+      } catch (_) {
+        progressHtml = await this.captureFullPageHtml();
+      }
+
+      try {
+        const selectInfo = await this.client.client.evaluate(() =>
+          Array.from(document.querySelectorAll('select')).map((sel) => {
+            const id = (sel as HTMLSelectElement).id;
+            const name = (sel as HTMLSelectElement).name;
+            const labelEl = id ? document.querySelector(`label[for="${id}"]`) : null;
+            const label = (labelEl as HTMLElement | null)?.innerText?.trim() || '';
+            const opts = Array.from((sel as HTMLSelectElement).options)
+              .slice(0, 4).map(o => o.text);
+            return { id, name, label, opts };
+          }),
+        );
+        console.log(`[AI-Step] Progressive scan selects: ${JSON.stringify(selectInfo)}`);
+      } catch (_) {}
+
+      console.log(`[AI-Step] Progressive scan (round ${round + 1}): unfilled required fields detected — html length=${progressHtml.length} (first 800 chars): ${progressHtml.substring(0, 800)}`);
+      console.log(`[AI-Step] Progressive scan (round ${round + 1}): calling AI for ${url}`);
+
+      let extraActions: AiFillAction[] = [];
+      try {
+        const extra = await aiHelper.getFillActions(progressScreenshot, progressHtml, fieldOverrides, messages);
+        messages = extra.messages;
+        extraActions = extra.actions.filter(a => a.inputType !== 'click');
+      } catch (e) {
+        console.log(`[AI-Step] Progressive scan AI call failed (non-fatal): ${e}`);
+        break;
+      }
+
+      if (extraActions.length === 0) break;
+
+      console.log(`[AI-Step] Progressive scan: filling ${extraActions.length} additional field(s)`);
+      await this.executeFillActions(extraActions, false, fieldOverrides);
+
+      await this.fillEmptyRequiredSelects(fieldOverrides);
+      await this.fillEmptyRequiredInputs(fieldOverrides);
+    }
+  }
+
+  // ── DOM-based required-field filling ──────────────────────────────────────
+
+  /**
+   * Programmatically fill any visible required <select> elements whose current
+   * value is empty or a placeholder, without relying on AI-generated selectors.
+   */
+  async fillEmptyRequiredSelects(fieldOverrides: Record<string, string>): Promise<void> {
+    try {
+      const emptySelects = await this.client.client.evaluate(() => {
+        const PLACEHOLDER_VALUES = ['', 'select...'];
+        const results: Array<{ id: string; name: string; selector: string; options: string[] }> = [];
+
+        const selects = Array.from(document.querySelectorAll(
+          'select[required], select[aria-required="true"], select.mktoRequired, select.mktoField',
+        )) as HTMLSelectElement[];
+
+        for (const sel of selects) {
+          if (!sel.offsetParent) continue;
+          const rect = sel.getBoundingClientRect();
+          if (rect.left < -200 || rect.top < -200) continue;
+          const val = sel.value.trim().toLowerCase();
+          if (!PLACEHOLDER_VALUES.includes(val)) continue;
+
+          const options = Array.from(sel.options)
+            .map(o => o.value)
+            .filter(v => v && v.trim().toLowerCase() !== 'select...');
+
+          if (options.length === 0) continue;
+
+          const id = sel.id;
+          const name = sel.name;
+          const selector = id ? `#${id}` : (name ? `[name="${name}"]` : '');
+          if (!selector) continue;
+
+          results.push({ id, name, selector, options });
+        }
+        return results;
+      }) as Array<{ id: string; name: string; selector: string; options: string[] }>;
+
+      if (emptySelects.length === 0) return;
+
+      for (const field of emptySelects) {
+        try {
+          const currentVal = await this.client.client.evaluate((sel: string) => {
+            const el = document.querySelector(sel) as HTMLSelectElement | null;
+            return el ? el.value : null;
+          }, field.selector);
+          if (currentVal !== null && currentVal !== '' && currentVal.toLowerCase() !== 'select...') continue;
+        } catch (_) {}
+
+        const overrideValue = fieldOverrides[field.id] || fieldOverrides[field.name] || fieldOverrides[field.selector];
+        const valueToSet = overrideValue || field.options[0];
+
+        console.log(`[AI-Step] Auto-filling empty select "${field.selector}" → "${valueToSet.substring(0, 60)}"`);
+        try {
+          await this.client.fillOutField(field.selector, valueToSet);
+
+          const domVal = await this.client.client.evaluate((sel: string) => {
+            const el = document.querySelector(sel) as HTMLSelectElement | null;
+            return el ? el.value : '__NOT_FOUND__';
+          }, field.selector);
+          console.log(`[AI-Step] Auto-fill select post-fill: "${field.selector}" → DOM value="${domVal}"`);
+
+          await this.sleep(1500);
+        } catch (e) {
+          console.log(`[AI-Step] Auto-fill select failed for "${field.selector}" (non-fatal): ${e}`);
+        }
+      }
+    } catch (e) {
+      console.log(`[AI-Step] fillEmptyRequiredSelects error (non-fatal): ${e}`);
+    }
+  }
+
+  /**
+   * Programmatically fill visible required text/email/tel/number/textarea inputs
+   * that are still empty after the AI fill round.
+   */
+  async fillEmptyRequiredInputs(fieldOverrides: Record<string, string>): Promise<void> {
+    try {
+      const emptyInputs = await this.client.client.evaluate(() => {
+        const TEXT_TYPES = new Set(['text', 'email', 'tel', 'number', 'url', 'search', 'textarea', '']);
+
+        function getLabelText(el: HTMLElement): string {
+          const id = el.id;
+          if (id) {
+            const label = document.querySelector(`label[for="${id}"]`) as HTMLElement | null;
+            if (label) return label.innerText || label.textContent || '';
+          }
+          let p: Element | null = el.parentElement;
+          while (p && p !== document.body) {
+            if (p.tagName === 'LABEL') return (p as HTMLElement).innerText || '';
+            const siblingLabel = p.querySelector('label');
+            if (siblingLabel) return (siblingLabel as HTMLElement).innerText || '';
+            p = p.parentElement;
+          }
+          return '';
+        }
+
+        const results: Array<{ id: string; name: string; selector: string; labelText: string; inputType: string }> = [];
+        const SELECTORS = [
+          'input[required]', 'input[aria-required="true"]', 'input.mktoRequired', 'input.mktoField',
+          'textarea[required]', 'textarea[aria-required="true"]', 'textarea.mktoRequired',
+        ].join(', ');
+
+        const inputs = Array.from(document.querySelectorAll(SELECTORS)) as HTMLInputElement[];
+        for (const el of inputs) {
+          if (!el.offsetParent) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.left < -200 || rect.top < -200) continue;
+          const type = (el.type || '').toLowerCase();
+          if (!TEXT_TYPES.has(type)) continue;
+          if ((el.value || '').trim() !== '') continue;
+
+          const id = el.id;
+          const name = el.name || '';
+          const selector = id ? `#${id}` : (name ? `[name="${name}"]` : '');
+          if (!selector) continue;
+
+          results.push({ id, name, selector, labelText: getLabelText(el), inputType: el.tagName.toLowerCase() });
+        }
+        return results;
+      }) as Array<{ id: string; name: string; selector: string; labelText: string; inputType: string }>;
+
+      if (emptyInputs.length === 0) return;
+
+      for (const field of emptyInputs) {
+        try {
+          const currentVal = await this.client.client.evaluate((sel: string) => {
+            const el = document.querySelector(sel) as HTMLInputElement | null;
+            return el ? el.value : null;
+          }, field.selector);
+          if (currentVal !== null && currentVal.trim() !== '') continue;
+        } catch (_) {}
+
+        const overrideValue = fieldOverrides[field.id] || fieldOverrides[field.name] || fieldOverrides[field.selector];
+        const valueToSet = overrideValue || this.inferDummyValue(field.id, field.name, field.labelText, field.inputType);
+
+        console.log(`[AI-Step] Auto-filling empty input "${field.selector}" (label: "${field.labelText.trim().substring(0, 40)}") → "${valueToSet.substring(0, 60)}"`);
+        try {
+          await this.client.fillOutField(field.selector, valueToSet);
+        } catch (e) {
+          console.log(`[AI-Step] Auto-fill input failed for "${field.selector}" (non-fatal): ${e}`);
+        }
+      }
+    } catch (e) {
+      console.log(`[AI-Step] fillEmptyRequiredInputs error (non-fatal): ${e}`);
+    }
+  }
+
+  inferDummyValue(id: string, name: string, labelText: string, inputType: string): string {
+    const hint = `${id} ${name} ${labelText}`.toLowerCase();
+
+    if (/email/.test(hint)) return 'testrun@example.com';
+    if (/phone|tel|mobile|cell|fax/.test(hint)) return '555-555-0192';
+    if (/zip|postal|post.?code/.test(hint)) return '10001';
+    if (/city|town/.test(hint)) return 'New York';
+    if (/state|province|region/.test(hint) && inputType !== 'select') return 'NY';
+    if (/address|street|addr/.test(hint)) return '123 Main Street';
+    if (/company|organization|org|institution|firm|business|employer|account/.test(hint)) return 'Test Company';
+    if (/first.?name|given.?name|fname/.test(hint)) return 'Test';
+    if (/last.?name|family.?name|surname|lname/.test(hint)) return 'Run';
+    if (/full.?name|your.?name/.test(hint)) return 'Test Run';
+    if (/name/.test(hint)) return 'Test Run';
+    if (/title|subject/.test(hint)) return 'Test Subject';
+    if (/product|item|model|part/.test(hint)) return 'Test Product';
+    if (/serial|account.?num|customer.?num|id/.test(hint)) return '12345';
+    if (/url|website|web.?site/.test(hint)) return 'https://example.com';
+    if (/message|comment|feedback|description|details|notes|inquiry|question|issue/.test(hint)) {
+      return 'This is a test inquiry.';
+    }
+    if (inputType === 'textarea') return 'This is a test message.';
+    return 'Test Value';
+  }
+
+  // ── Required-field detection ───────────────────────────────────────────────
+
+  async hasUnfilledRequiredFields(): Promise<{ empty: boolean; details: string }> {
+    try {
+      const result = await this.client.client.evaluate(() => {
+        const PLACEHOLDER_TEXTS = ['select...', 'please select', '-- select --', '- select -'];
+        const unfilled: string[] = [];
+
+        const required = Array.from(document.querySelectorAll(
+          'input[required], input[aria-required="true"], input.mktoRequired, input.mktoField,' +
+          'select[required], select[aria-required="true"], select.mktoRequired,' +
+          'textarea[required], textarea[aria-required="true"], textarea.mktoRequired',
+        ));
+
+        // Group elements by their ID/name key. When a page embeds both a Marketo
+        // form and an Unbounce wrapper form (or other "ghost" duplicate), both
+        // will have fields with the same ID. A field counts as filled if ANY
+        // visible instance of it has a non-empty value.
+        const byKey = new Map<string, Element[]>();
+        for (const el of required) {
+          const rect = (el as HTMLElement).getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) continue;
+          if (!(el as HTMLElement).offsetParent) continue;
+          if (rect.left < -200 || rect.top < -200) continue;
+
+          const key = (el as HTMLInputElement).id || (el as HTMLInputElement).name || (el as HTMLElement).className || '?';
+          if (!byKey.has(key)) byKey.set(key, []);
+          byKey.get(key)!.push(el);
+        }
+
+        for (const [, els] of Array.from(byKey.entries())) {
+          const first = els[0];
+          const tag = first.tagName.toLowerCase();
+          if (tag === 'input' || tag === 'textarea') {
+            const anyFilled = els.some(el => ((el as HTMLInputElement).value || '').trim() !== '');
+            if (!anyFilled) {
+              unfilled.push(`${tag}[${(first as HTMLInputElement).name || first.id || '?'}]`);
+            }
+          } else if (tag === 'select') {
+            const anyFilled = els.some(el => {
+              const val = (el as HTMLSelectElement).value || '';
+              return val.trim() !== '' && !PLACEHOLDER_TEXTS.some(p => val.toLowerCase().startsWith(p));
+            });
+            if (!anyFilled) {
+              unfilled.push(`select[${(first as HTMLSelectElement).name || first.id || '?'}]`);
+            }
+          }
+        }
+
+        // Also check visible custom dropdown triggers that still show placeholder text
+        const seenTriggers = new Set<string>();
+        const triggers = Array.from(document.querySelectorAll(
+          '[role="combobox"], [aria-haspopup="listbox"], [class*="dropdown"] [class*="trigger"]',
+        ));
+        for (const el of triggers) {
+          if (!(el as HTMLElement).offsetParent) continue;
+          const rect = (el as HTMLElement).getBoundingClientRect();
+          if (rect.left < -200 || rect.top < -200) continue;
+          const text = ((el as HTMLElement).innerText || '').trim().toLowerCase();
+          if (PLACEHOLDER_TEXTS.some(p => text.startsWith(p))) {
+            const key = text.substring(0, 30);
+            if (seenTriggers.has(key)) continue;
+            seenTriggers.add(key);
+            unfilled.push(`custom-trigger "${(el as HTMLElement).innerText?.trim().substring(0, 40)}"`);
+          }
+        }
+        return unfilled;
+      }) as string[];
+
+      if (result.length > 0) {
+        console.log(`[AI-Step] Unfilled required fields (${result.length}): ${result.join(' | ')}`);
+        return { empty: true, details: result.join(', ') };
+      }
+      return { empty: false, details: '' };
+    } catch (_) {
+      return { empty: false, details: '' };
+    }
+  }
+
+  // ── Success / error detection ─────────────────────────────────────────────
+
+  /**
+   * Checks whether the form was successfully submitted after a submit action.
+   * Returns:
+   *  - 'success'              — submission confirmed (URL changed, thank-you text, or fields disappeared).
+   *  - 'scheduling_required'  — submission confirmed but a calendar/scheduling widget appeared.
+   *  - 'none'                 — no success signal detected yet.
+   */
+  async detectSuccess(preSubmitUrl: string, filledSelectors: string[] = []): Promise<SubmitOutcome> {
+    try {
+      const currentUrl = await this.client.client.url();
+      console.log(`[AI-Step] detectSuccess: url="${currentUrl.substring(0, 80)}" preUrl="${preSubmitUrl.substring(0, 80)}"`);
+      if (currentUrl !== preSubmitUrl) return 'success';
+
+      const hasSuccessMessage: boolean = await this.client.client.evaluate(() => {
+        const text = (document.body as HTMLElement).innerText.toLowerCase();
+        return [
+          'thank you', 'thanks!', 'success', 'submitted', 'received', 'confirmed',
+          'message was sent', 'your message', 'been sent', 'we\'ll be in touch',
+          'we will be in touch', 'get back to you', 'hear from us', 'contact you soon',
+          'on its way', 'request received', 'form submitted', 'submission received',
+        ].some((p) => text.includes(p));
+      }) as boolean;
+      if (hasSuccessMessage) return 'success';
+
+      if (filledSelectors.length >= 2) {
+        const allGone: boolean = await this.client.client.evaluate((selectors: string[]) => {
+          return selectors.every(sel => document.querySelector(sel) === null);
+        }, filledSelectors) as boolean;
+        if (allGone) return 'success';
+      }
+
+      // Check whether a scheduling follow-up appeared in-page
+      const schedulingType = await this.detectSchedulingFollowup();
+      console.log(`[AI-Step] detectSuccess: schedulingType="${schedulingType}"`);
+      if (schedulingType !== 'none') return 'scheduling_required';
+
+      return 'none';
+    } catch (err) {
+      console.log(`[AI-Step] detectSuccess threw: ${err}`);
+      return 'none';
+    }
+  }
+
+  async extractErrorText(): Promise<string> {
+    try {
+      const text: string = await this.client.client.evaluate(() => {
+        const selectors = [
+          '.error', '.errors', '.alert-danger', '.field-error',
+          '[class*="error"]', '[class*="invalid"]', '[aria-invalid="true"]',
+        ];
+
+        function isInteractive(el: Element): boolean {
+          let node: Element | null = el;
+          while (node && node !== document.body) {
+            const tag = node.tagName.toLowerCase();
+            if (['button', 'select', 'input', 'a', 'label'].includes(tag)) return true;
+            if ((node as HTMLElement).getAttribute('role') === 'option') return true;
+            if ((node as HTMLElement).getAttribute('type') === 'submit') return true;
+            node = node.parentElement;
+          }
+          return false;
+        }
+
+        const found: string[] = [];
+        for (const sel of selectors) {
+          document.querySelectorAll(sel).forEach((el) => {
+            if (isInteractive(el)) return;
+            const t = ((el as HTMLElement).innerText || '').trim();
+            if (t && t.length > 2 && !/^(submit|next|back|send|ok|yes|no|cancel)$/i.test(t)) {
+              found.push(t);
+            }
+          });
+        }
+        return found.slice(0, 5).join('; ');
+      }) as string;
+      return text;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // ── Scheduling follow-up ──────────────────────────────────────────────────
+
+  /**
+   * Detects whether a scheduling follow-up UI appeared after form submission.
+   * Returns the type so the caller can decide how to proceed.
+   */
+  private async detectSchedulingFollowup(): Promise<SchedulingFollowupType> {
+    try {
+      // Check for known cross-origin scheduling iframes first.
+      // NOTE: Only include domains that ALWAYS embed as cross-origin iframes.
+      // Widgets like LeanData render inline in the main DOM (not cross-origin iframes)
+      // and must NOT be listed here, or they will be incorrectly blocked.
+      const hasCrossOrigin: boolean = await this.client.client.evaluate(() => {
+        const SCHEDULING_DOMAINS = [
+          'calendly.com', 'meetings.hubspot.com', 'chilipiper.com', 'savvycal.com',
+          'oncehub.com', 'acuityscheduling.com', 'hubspot.com/meetings',
+        ];
+        return Array.from(document.querySelectorAll('iframe')).some(iframe => {
+          const src = iframe.src || '';
+          return SCHEDULING_DOMAINS.some(d => src.includes(d));
+        });
+      }) as boolean;
+      if (hasCrossOrigin) return 'cross_origin_iframe';
+
+      // Check for inline scheduling UI — searches both the main frame and any
+      // accessible same-origin iframes (e.g. LeanData renders its calendar
+      // inside a same-origin iframe, making main-frame DOM queries miss it).
+      const result = await this.client.client.evaluate(() => {
+        const TIME_PATTERN = /^\d{1,2}:\d{2}\s*(am|pm)?$/i;
+        const SCHEDULING_PHRASES = [
+          'select an available time', 'choose a time', 'schedule a call',
+          'book a time', 'pick a time', 'select a time', 'choose a date',
+          'schedule a meeting', 'book a meeting', 'pick a date',
+        ];
+
+        function findTimeSlots(root: Document | Element): string[] {
+          // Scan ALL elements (not just leaves) for time-pattern text, to be
+          // robust to accessibility spans or wrapper elements around the text.
+          return Array.from(root.querySelectorAll('*')).filter(el => {
+            const text = (el as HTMLElement).innerText?.trim() || '';
+            if (!TIME_PATTERN.test(text)) return false;
+            const r = (el as HTMLElement).getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }).map(el => (el as HTMLElement).innerText?.trim() || '');
+        }
+
+        function hasSchedulingPhrase(root: Document): boolean {
+          const text = (root.body as HTMLElement)?.innerText?.toLowerCase() || '';
+          return SCHEDULING_PHRASES.some(p => text.includes(p));
+        }
+
+        // Main frame check — return diagnostic info
+        const mainSlots = findTimeSlots(document);
+        const mainPhrase = hasSchedulingPhrase(document);
+
+        // Same-origin iframe check (cross-origin iframes throw and are skipped)
+        const iframes = Array.from(document.querySelectorAll('iframe'));
+        const iframeResults: string[] = [];
+        for (const iframe of iframes) {
+          try {
+            const doc = (iframe as HTMLIFrameElement).contentDocument;
+            if (!doc || !doc.body) continue;
+            const slots = findTimeSlots(doc);
+            const phrase = hasSchedulingPhrase(doc);
+            if (slots.length > 0 || phrase) {
+              iframeResults.push(`iframe[src=${iframe.src.substring(0, 60)}] slots=${slots.length} phrase=${phrase}`);
+            }
+            if (slots.length >= 2 || phrase) return { found: true, info: `iframe: slots=${JSON.stringify(slots.slice(0, 3))}` };
+          } catch (_) { /* cross-origin — skip */ }
+        }
+
+        if (mainSlots.length >= 2 || mainPhrase) {
+          return { found: true, info: `main: slots=${JSON.stringify(mainSlots.slice(0, 3))} phrase=${mainPhrase}` };
+        }
+
+        return { found: false, info: `main: slots=${mainSlots.length} phrase=${mainPhrase} iframes=[${iframeResults.join(', ')}]` };
+      }) as { found: boolean; info: string };
+
+      console.log(`[AI-Step] detectSchedulingFollowup: ${result.info}`);
+      return result.found ? 'inline' : 'none';
+    } catch (err) {
+      console.log(`[AI-Step] detectSchedulingFollowup threw: ${err}`);
+      return 'none';
+    }
+  }
+
+  /**
+   * Handles a scheduling follow-up that appeared after initial form submission.
+   * Attempts to find and click the earliest available time slot, optionally
+   * navigating the calendar date-first when no slots are immediately visible.
+   *
+   * Returns a result indicating success/failure and which slot was selected.
+   * The caller should treat failure as a step-level error.
+   */
+  async handleSchedulingFollowup(
+    maxRetries: number = 2,
+    fieldOverrides: Record<string, string> = {},
+  ): Promise<SchedulingResult> {
+    const schedulingType = await this.detectSchedulingFollowup();
+
+    if (schedulingType === 'cross_origin_iframe') {
+      return {
+        success: false,
+        errorMessage:
+          'A calendar scheduling widget appeared in a cross-origin iframe (Calendly, HubSpot, etc.) ' +
+          'that cannot be automated due to browser security restrictions. Please complete scheduling manually.',
+      };
+    }
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      console.log(`[AI-Step] Scheduling follow-up attempt ${attempt}/${maxRetries}`);
+
+      // Phase 1: direct time slot scan
+      const slotResult = await this.findAndClickEarliestSlot();
+
+      if (slotResult.clicked) {
+        console.log(`[AI-Step] Scheduling: clicked time slot "${slotResult.slotText}"`);
+        await this.sleep(1500);
+        await this.handleSchedulingConfirmation(fieldOverrides);
+        if (await this.detectSchedulingSuccess()) {
+          return { success: true, slotText: slotResult.slotText };
+        }
+        console.log(`[AI-Step] Scheduling attempt ${attempt}: slot clicked but confirmation not detected`);
+      } else {
+        // Phase 2: date-first fallback (Calendly/HubSpot style)
+        console.log(`[AI-Step] Scheduling: no immediate time slots — trying date-first calendar navigation`);
+        const dateClicked = await this.clickEarliestAvailableDate();
+
+        if (dateClicked) {
+          await this.sleep(2500); // wait for time slots to load
+          const slotResult2 = await this.findAndClickEarliestSlot();
+
+          if (slotResult2.clicked) {
+            console.log(`[AI-Step] Scheduling: clicked time slot "${slotResult2.slotText}" after date selection`);
+            await this.sleep(1500);
+            await this.handleSchedulingConfirmation(fieldOverrides);
+            if (await this.detectSchedulingSuccess()) {
+              return { success: true, slotText: slotResult2.slotText };
+            }
+            console.log(`[AI-Step] Scheduling attempt ${attempt}: slot clicked but confirmation not detected after date navigation`);
+          } else {
+            console.log(`[AI-Step] Scheduling attempt ${attempt}: date clicked but no time slots appeared`);
+          }
+        } else {
+          console.log(`[AI-Step] Scheduling attempt ${attempt}: no dates or time slots found`);
+        }
+      }
+
+      if (attempt < maxRetries) {
+        await this.sleep(2000);
+      }
+    }
+
+    return {
+      success: false,
+      errorMessage:
+        'A scheduling follow-up appeared but no available time slots could be found or selected. ' +
+        'The calendar may require manual interaction.',
+    };
+  }
+
+  private async findAndClickEarliestSlot(): Promise<{ clicked: boolean; slotText?: string }> {
+    try {
+      const uid = `__ai-step-slot-${Date.now()}`;
+      const slotInfo = await this.client.client.evaluate((uniqueId: string) => {
+        const TIME_PATTERN = /^\d{1,2}:\d{2}\s*(am|pm)?$/i;
+        const DISABLED_CLASSES = ['disabled', 'unavailable', 'booked', 'past', 'inactive', 'not-available', 'grayed'];
+
+        const isDisabled = (el: Element) => {
+          if ((el as HTMLElement).getAttribute('disabled') !== null) return true;
+          if ((el as HTMLElement).getAttribute('aria-disabled') === 'true') return true;
+          const cls = (el as HTMLElement).className.toLowerCase();
+          if (DISABLED_CLASSES.some(c => cls.includes(c))) return true;
+          if (window.getComputedStyle(el as HTMLElement).pointerEvents === 'none') return true;
+          return false;
+        };
+
+        const isVisible = (el: Element) => {
+          const r = (el as HTMLElement).getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && r.top >= -100;
+        };
+
+        const candidates = Array.from(document.querySelectorAll(
+          'button, [role="button"], [role="option"], li, div[tabindex="0"], span[tabindex="0"]',
+        )).filter(el => {
+          const text = (el as HTMLElement).innerText?.trim() || '';
+          return TIME_PATTERN.test(text) && isVisible(el) && !isDisabled(el);
+        });
+
+        if (candidates.length === 0) return { found: false };
+
+        // Sort by visual position: left-to-right columns, then top-to-bottom rows
+        candidates.sort((a, b) => {
+          const ra = (a as HTMLElement).getBoundingClientRect();
+          const rb = (b as HTMLElement).getBoundingClientRect();
+          const colA = Math.round(ra.left / 50);
+          const colB = Math.round(rb.left / 50);
+          if (colA !== colB) return colA - colB;
+          return ra.top - rb.top;
+        });
+
+        const earliest = candidates[0] as HTMLElement;
+        const slotText = earliest.innerText?.trim() || '';
+        earliest.setAttribute('data-ai-step-target', uniqueId);
+        return { found: true, slotText, uid: uniqueId };
+      }, uid) as { found: boolean; slotText?: string; uid?: string };
+
+      if (!slotInfo.found || !slotInfo.uid) return { clicked: false };
+
+      // Click via JS to avoid visibility restrictions
+      await this.client.client.evaluate((id: string) => {
+        const el = document.querySelector(`[data-ai-step-target="${id}"]`) as HTMLElement | null;
+        if (el) { el.click(); el.removeAttribute('data-ai-step-target'); }
+      }, slotInfo.uid);
+
+      return { clicked: true, slotText: slotInfo.slotText };
+    } catch (_) {
+      return { clicked: false };
+    }
+  }
+
+  private async clickEarliestAvailableDate(): Promise<boolean> {
+    try {
+      return await this.client.client.evaluate(() => {
+        const DAY_PATTERN = /^([1-9]|[12]\d|3[01])$/;
+        const DISABLED_CLASSES = ['disabled', 'unavailable', 'past', 'empty', 'inactive', 'grayed'];
+
+        const isDisabled = (el: Element) => {
+          if ((el as HTMLElement).getAttribute('aria-disabled') === 'true') return true;
+          if ((el as HTMLElement).getAttribute('disabled') !== null) return true;
+          const cls = (el as HTMLElement).className.toLowerCase();
+          return DISABLED_CLASSES.some(c => cls.includes(c));
+        };
+
+        const isVisible = (el: Element) => {
+          const r = (el as HTMLElement).getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+
+        const daySlots = Array.from(document.querySelectorAll(
+          '[role="button"], [role="gridcell"], button, td, div[tabindex="0"]',
+        )).filter(el => {
+          const text = (el as HTMLElement).innerText?.trim() || '';
+          return DAY_PATTERN.test(text) && isVisible(el) && !isDisabled(el);
+        });
+
+        if (daySlots.length === 0) return false;
+
+        daySlots.sort((a, b) =>
+          parseInt((a as HTMLElement).innerText?.trim() || '99') -
+          parseInt((b as HTMLElement).innerText?.trim() || '99'),
+        );
+
+        (daySlots[0] as HTMLElement).click();
+        return true;
+      }) as boolean;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  private async handleSchedulingConfirmation(fieldOverrides: Record<string, string>): Promise<void> {
+    try {
+      await this.sleep(1500);
+
+      const CONFIRM_TEXTS = ['confirm', 'schedule', 'book it', 'reserve', 'submit', 'done', 'next', 'book appointment'];
+      const confirmClicked: boolean = await this.client.client.evaluate((texts: string[]) => {
+        const isVisible = (el: Element) => {
+          const r = (el as HTMLElement).getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const buttons = Array.from(document.querySelectorAll(
+          'button, [role="button"], input[type="submit"]',
+        )).filter(isVisible);
+
+        const match = buttons.find(el => {
+          const text = ((el as HTMLElement).innerText || (el as HTMLInputElement).value || '').trim().toLowerCase();
+          return texts.some(t => text === t || text.startsWith(t));
+        });
+        if (match) { (match as HTMLElement).click(); return true; }
+        return false;
+      }, CONFIRM_TEXTS) as boolean;
+
+      if (confirmClicked) {
+        console.log(`[AI-Step] Scheduling: clicked confirmation button`);
+        await this.sleep(1500);
+
+        // Some scheduling UIs ask for name/email again in the confirmation step
+        await this.fillEmptyRequiredInputs(fieldOverrides);
+      }
+    } catch (_) {}
+  }
+
+  private async detectSchedulingSuccess(): Promise<boolean> {
+    try {
+      const text: string = await this.client.client.evaluate(() =>
+        (document.body as HTMLElement).innerText.toLowerCase(),
+      ) as string;
+
+      return [
+        'confirmed', 'you\'re all set', 'see you', 'check your email',
+        'event scheduled', 'meeting booked', 'scheduled', 'booking confirmed',
+        'appointment confirmed', 'you\'re scheduled', 'you are scheduled',
+        'we\'ll see you', 'your meeting', 'invite sent', 'calendar invite',
+        'booking complete', 'all done',
+      ].some(p => text.includes(p));
+    } catch (_) {
+      return false;
     }
   }
 }
