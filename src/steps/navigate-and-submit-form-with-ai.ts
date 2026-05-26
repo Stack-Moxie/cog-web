@@ -330,7 +330,17 @@ export class NavigateAndSubmitFormWithAI extends BaseStep implements StepInterfa
         const submitClickActions = fillActions.filter(a => a.inputType === 'click');
         const fieldFillActions = fillActions.filter(a => a.inputType !== 'click');
 
-        const anyFillFailed = await domHelper.executeFillActions(fieldFillActions, false, fieldOverrides);
+        // Resolve the submit form scope once from the click action's button so that
+        // executeFillActions and fillProgressiveFields can scope all field fills to
+        // the correct form (e.g. the Unbounce form rather than the off-screen ghost).
+        let submitFormScope: string | null = null;
+        if (submitClickActions.length > 0) {
+          try {
+            submitFormScope = await domHelper.resolveSubmitFormScope(submitClickActions[0].selector);
+          } catch (_) {}
+        }
+
+        const anyFillFailed = await domHelper.executeFillActions(fieldFillActions, false, fieldOverrides, submitFormScope);
 
         // Note: applyOverridesToPage (the DOM-scan safety-net) is intentionally
         // not called here. Overrides are applied inline by executeFillActions using
@@ -338,7 +348,7 @@ export class NavigateAndSubmitFormWithAI extends BaseStep implements StepInterfa
         // re-querying all forms by key name (which can match the wrong field).
         // The safety-net is kept on AiFormFillDomHelper for use in edge cases.
 
-        await domHelper.fillProgressiveFields(aiHelper, messages, fieldOverrides, url);
+        await domHelper.fillProgressiveFields(aiHelper, messages, fieldOverrides, url, submitFormScope);
 
         if (anyFillFailed) {
           console.log(`[AI-Step] One or more fill actions failed on attempt ${attempt} — progressive scan ran to compensate`);
