@@ -519,6 +519,59 @@ export class AiFormFillDomHelper {
   // ── Fill action execution ─────────────────────────────────────────────────
 
   /**
+   * Given the selector of a submit button, returns a CSS scope string for the
+   * associated `<form>` element (e.g. `#mktoForm_1985` or `form[action="/path"]`).
+   *
+   * Handles two layouts:
+   *  1. Button is INSIDE the form — walk up with `closest('form')`.
+   *  2. Unbounce-style — button is OUTSIDE the form; the form has
+   *     `data-ub-ms-submit-id="<buttonId>"`.  We strip the leading `#` from the
+   *     selector and search for a form with a matching data attribute.
+   *
+   * Returns null if no matching form can be found.
+   */
+  async resolveSubmitFormScope(clickSelector: string): Promise<string | null> {
+    try {
+      const scope = await this.client.client.evaluate((clickSel: string) => {
+        const btn = document.querySelector(clickSel);
+
+        // Layout 1: button is inside a <form>
+        if (btn) {
+          const form = btn.closest('form') as HTMLFormElement | null;
+          if (form) {
+            if (form.id) return '#' + CSS.escape(form.id);
+            const action = form.getAttribute('action') || '';
+            if (action) {
+              return 'form[action="' + action.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]';
+            }
+          }
+        }
+
+        // Layout 2: Unbounce — form has data-ub-ms-submit-id pointing to the button id
+        const btnId = clickSel.startsWith('#') ? clickSel.slice(1) : null;
+        if (btnId) {
+          const ubForm = document.querySelector(
+            'form[data-ub-ms-submit-id="' + CSS.escape(btnId) + '"]',
+          ) as HTMLFormElement | null;
+          if (ubForm) {
+            if (ubForm.id) return '#' + CSS.escape(ubForm.id);
+            const action = ubForm.getAttribute('action') || '';
+            if (action) {
+              return 'form[action="' + action.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]';
+            }
+          }
+        }
+
+        return null;
+      }, clickSelector) as string | null;
+      if (scope) console.log(`[AI-Step] Submit form scope: "${scope}"`);
+      return scope;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
    * Executes a list of fill/reveal actions in order.
    *
    * @param actions       The actions to execute.
@@ -528,8 +581,35 @@ export class AiFormFillDomHelper {
    *                      When false (default), "click" is treated as a form submit.
    * @returns             True if any action threw an error (reveal phase only), false if all succeeded.
    */
-  async executeFillActions(actions: AiFillAction[], isRevealPhase: boolean = false, overrides?: Record<string, string>): Promise<boolean> {
+  async executeFillActions(
+    actions: AiFillAction[],
+    isRevealPhase: boolean = false,
+    overrides?: Record<string, string>,
+    submitFormScopeHint?: string | null,
+  ): Promise<boolean> {
     let anyFailed = false;
+
+    // Determine the form that will be submitted so fills target the right form when
+    // duplicate field IDs exist (e.g. Unbounce landing-page form + embedded Marketo form
+    // + hidden Marketo ghost copy).  The Marketo ghost form is off-screen at −9999 px but
+    // Puppeteer's waitForSelector considers it "visible" (offsetWidth > 0), so unscoped
+    // selectors like `#FirstName` always resolve to the ghost element.
+    //
+    // Precedence: caller-supplied hint > click action in this action list > none.
+    let submitFormScope: string | null = submitFormScopeHint ?? null;
+    if (!isRevealPhase && !submitFormScope) {
+      const clickAction = actions.find(a => a.inputType === 'click');
+      if (clickAction) {
+        try {
+          submitFormScope = await this.resolveSubmitFormScope(clickAction.selector);
+        } catch (_) {}
+      }
+    }
+    // Log scope only when it was auto-detected here (hint callers log it themselves).
+    if (!isRevealPhase && submitFormScope && !submitFormScopeHint) {
+      console.log(`[AI-Step] Submit form scope (auto-detected): "${submitFormScope}"`);
+    }
+
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
       const phase = isRevealPhase ? 'reveal' : 'fill';
@@ -595,20 +675,25 @@ export class AiFormFillDomHelper {
 
           if (action.inputType === 'select') {
             try {
-              const selectState = await this.client.client.evaluate((sel: string, targetVal: string) => {
+              const selectState = await this.client.client.evaluate((sel: string, targetVal: string, formScope: string | null) => {
                 let resolved = sel;
                 const all = Array.from(document.querySelectorAll(sel));
                 if (all.length > 1) {
-                  for (let idx = 0; idx < all.length; idx++) {
-                    const r = (all[idx] as HTMLElement).getBoundingClientRect();
-                    const cs = window.getComputedStyle(all[idx] as HTMLElement);
-                    if (
-                      r.left > -200 && r.top > -200 && r.width > 0 &&
-                      cs.visibility !== 'hidden' && cs.display !== 'none'
-                    ) {
-                      const form = (all[idx] as HTMLElement).closest('form[id]') as HTMLElement | null;
-                      if (form && form.id) resolved = '#' + CSS.escape(form.id) + ' ' + sel;
-                      break;
+                  if (formScope) {
+                    const scoped = formScope + ' ' + sel;
+                    if (document.querySelector(scoped)) resolved = scoped;
+                  } else {
+                    for (let idx = 0; idx < all.length; idx++) {
+                      const r = (all[idx] as HTMLElement).getBoundingClientRect();
+                      const cs = window.getComputedStyle(all[idx] as HTMLElement);
+                      if (
+                        r.left > -200 && r.top > -200 && r.width > 0 &&
+                        cs.visibility !== 'hidden' && cs.display !== 'none'
+                      ) {
+                        const form = (all[idx] as HTMLElement).closest('form[id]') as HTMLElement | null;
+                        if (form && form.id) resolved = '#' + CSS.escape(form.id) + ' ' + sel;
+                        break;
+                      }
                     }
                   }
                 }
@@ -620,7 +705,7 @@ export class AiFormFillDomHelper {
                   o => o.value.toLowerCase() === tl || o.text.trim().toLowerCase() === tl,
                 );
                 return { resolved, currentVal, optionExists };
-              }, normalizedSelector, action.value);
+              }, normalizedSelector, action.value, submitFormScope);
 
               if (selectState && typeof selectState === 'object') {
                 const resolved = (selectState as any).resolved;
@@ -652,25 +737,35 @@ export class AiFormFillDomHelper {
 
           if (action.inputType !== 'select') {
             try {
-              const resolved = await this.client.client.evaluate((sel: string) => {
+              const resolved = await this.client.client.evaluate((sel: string, formScope: string | null) => {
                 let active = sel;
                 const all = Array.from(document.querySelectorAll(sel));
                 if (all.length > 1) {
-                  for (let idx = 0; idx < all.length; idx++) {
-                    const r = (all[idx] as HTMLElement).getBoundingClientRect();
-                    const cs = window.getComputedStyle(all[idx] as HTMLElement);
-                    if (
-                      r.left > -200 && r.top > -200 && r.width > 0 &&
-                      cs.visibility !== 'hidden' && cs.display !== 'none'
-                    ) {
-                      const form = (all[idx] as HTMLElement).closest('form[id]') as HTMLElement | null;
-                      if (form && form.id) active = '#' + CSS.escape(form.id) + ' ' + sel;
-                      break;
+                  if (formScope) {
+                    // We know which form will be submitted — scope directly to it.
+                    // This prevents fills from landing on the off-screen ghost form
+                    // (which comes first in DOM but is at −9999 px).
+                    const scoped = formScope + ' ' + sel;
+                    if (document.querySelector(scoped)) {
+                      active = scoped;
+                    }
+                  } else {
+                    for (let idx = 0; idx < all.length; idx++) {
+                      const r = (all[idx] as HTMLElement).getBoundingClientRect();
+                      const cs = window.getComputedStyle(all[idx] as HTMLElement);
+                      if (
+                        r.left > -200 && r.top > -200 && r.width > 0 &&
+                        cs.visibility !== 'hidden' && cs.display !== 'none'
+                      ) {
+                        const form = (all[idx] as HTMLElement).closest('form[id]') as HTMLElement | null;
+                        if (form && form.id) active = '#' + CSS.escape(form.id) + ' ' + sel;
+                        break;
+                      }
                     }
                   }
                 }
                 return active;
-              }, normalizedSelector);
+              }, normalizedSelector, submitFormScope);
               if (typeof resolved === 'string' && resolved.length > 0) {
                 activeSelector = resolved;
                 if (activeSelector !== normalizedSelector) {
@@ -679,15 +774,59 @@ export class AiFormFillDomHelper {
               }
             } catch (_) {}
 
-            // Clear the field before typing. el.value = '' is intercepted by
-            // React's controlled-input shim and has no effect. The native property
-            // setter (accessed directly on HTMLInputElement.prototype) bypasses
-            // React's override and clears the raw DOM value. We intentionally do
-            // NOT dispatch input/change events here — doing so on the empty value
-            // triggers Marketo (and similar form JS) to reset field state. The
-            // subsequent fillOutField keyboard events are sufficient for both plain
-            // HTML inputs and React/Mantine controlled inputs to accept the new value.
-            if (action.inputType !== 'checkbox' && action.inputType !== 'radio') {
+          }
+
+          // Apply fieldOverride for this selector if one matches, so the correct
+          // value is used even when the AI generates a different value. We use the
+          // AI's already-resolved selector (activeSelector) to find the match,
+          // which is more reliable than re-querying all forms by key name.
+          let fillValue = action.value;
+          if (!isRevealPhase && overrides && Object.keys(overrides).length > 0) {
+            const overrideVal = this.findOverrideValueForSelector(activeSelector, overrides);
+            if (overrideVal !== undefined) {
+              console.log(`[AI-Step] [fill] override applied: "${activeSelector}" → "${overrideVal.substring(0, 60)}"`);
+              fillValue = overrideVal;
+            }
+          }
+
+          // For text-type inputs, use an atomic select-all + insertText approach.
+          // This is more reliable than clear-then-type across React, Marketo, and other
+          // form frameworks because it:
+          //   1. Is a single DOM operation — no gap where form JS can restore old value
+          //   2. Fires a proper 'input' event with the NEW value (not an empty clear event
+          //      that can trigger Marketo to reset state)
+          //   3. Works with React (React reads event.target.value on 'input') and Marketo
+          // If execCommand is unavailable (very rare in Chromium), we fall through to
+          // the fillOutField path which uses Puppeteer's page.type() as a fallback.
+          let textFillHandled = false;
+          if (action.inputType !== 'select' &&
+              action.inputType !== 'checkbox' && action.inputType !== 'radio') {
+            try {
+              textFillHandled = await (this.client as any)['___currentFrame'].evaluate(
+                (sel: string, val: string) => {
+                  const el = (document as Document).querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
+                  if (!el) return false;
+                  el.focus();
+                  // selectAll within the focused input, then replace selection with val
+                  (document as Document).execCommand('selectAll', false, '');
+                  const ok = (document as Document).execCommand('insertText', false, val);
+                  // execCommand returns false when not supported; verify the value was set
+                  return ok && ((el as HTMLInputElement).value === val || (el as HTMLTextAreaElement).value === val);
+                },
+                activeSelector,
+                fillValue,
+              ) as boolean;
+            } catch (_) {}
+          }
+
+          if (!textFillHandled) {
+            // Fallback: native-setter clear + fillOutField (handles selects, checkboxes,
+            // radios, and any text inputs where execCommand was unavailable).
+            if (action.inputType !== 'checkbox' && action.inputType !== 'radio' &&
+                action.inputType !== 'select') {
+              // Clear with native property setter (bypasses React's controlled-input shim).
+              // We do NOT dispatch events on the empty value to avoid triggering Marketo's
+              // field-reset logic; the subsequent type() events are sufficient.
               try {
                 await (this.client as any)['___currentFrame'].evaluate((sel: string) => {
                   const el = (document as Document).querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
@@ -704,22 +843,8 @@ export class AiFormFillDomHelper {
                 }, activeSelector);
               } catch (_) {}
             }
+            await this.client.fillOutField(activeSelector, fillValue);
           }
-
-          // Apply fieldOverride for this selector if one matches, so the correct
-          // value is used even when the AI generates a different value. We use the
-          // AI's already-resolved selector (activeSelector) to find the match,
-          // which is more reliable than re-querying all forms by key name.
-          let fillValue = action.value;
-          if (!isRevealPhase && overrides && Object.keys(overrides).length > 0) {
-            const overrideVal = this.findOverrideValueForSelector(activeSelector, overrides);
-            if (overrideVal !== undefined) {
-              console.log(`[AI-Step] [fill] override applied: "${activeSelector}" → "${overrideVal.substring(0, 60)}"`);
-              fillValue = overrideVal;
-            }
-          }
-
-          await this.client.fillOutField(activeSelector, fillValue);
 
           if (action.inputType === 'select') {
             try {
@@ -809,6 +934,7 @@ export class AiFormFillDomHelper {
     messages: any[],
     fieldOverrides: Record<string, string>,
     url: string,
+    submitFormScope?: string | null,
   ): Promise<void> {
     const MAX_PROGRESSIVE_ROUNDS = 2;
     for (let round = 0; round < MAX_PROGRESSIVE_ROUNDS; round++) {
@@ -880,7 +1006,7 @@ export class AiFormFillDomHelper {
       if (extraActions.length === 0) break;
 
       console.log(`[AI-Step] Progressive scan: filling ${extraActions.length} additional field(s)`);
-      await this.executeFillActions(extraActions, false, fieldOverrides);
+      await this.executeFillActions(extraActions, false, fieldOverrides, submitFormScope);
 
       await this.fillEmptyRequiredSelects(fieldOverrides);
       await this.fillEmptyRequiredInputs(fieldOverrides);
@@ -904,9 +1030,11 @@ export class AiFormFillDomHelper {
         )) as HTMLSelectElement[];
 
         for (const sel of selects) {
-          if (!sel.offsetParent) continue;
           const rect = sel.getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) continue;
           if (rect.left < -200 || rect.top < -200) continue;
+          const cs = window.getComputedStyle(sel as HTMLElement);
+          if (cs.visibility === 'hidden' || cs.display === 'none') continue;
           const val = sel.value.trim().toLowerCase();
           if (!PLACEHOLDER_VALUES.includes(val)) continue;
 
@@ -993,9 +1121,11 @@ export class AiFormFillDomHelper {
 
         const inputs = Array.from(document.querySelectorAll(SELECTORS)) as HTMLInputElement[];
         for (const el of inputs) {
-          if (!el.offsetParent) continue;
           const rect = el.getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) continue;
           if (rect.left < -200 || rect.top < -200) continue;
+          const cs = window.getComputedStyle(el as HTMLElement);
+          if (cs.visibility === 'hidden' || cs.display === 'none') continue;
           const type = (el.type || '').toLowerCase();
           if (!TEXT_TYPES.has(type)) continue;
           if ((el.value || '').trim() !== '') continue;
@@ -1045,6 +1175,9 @@ export class AiFormFillDomHelper {
     if (/city|town/.test(hint)) return 'New York';
     if (/state|province|region/.test(hint) && inputType !== 'select') return 'NY';
     if (/address|street|addr/.test(hint)) return '123 Main Street';
+    // url/website must come before company/business — "Business Website URL" contains
+    // both "business" and "url/website", and should resolve to a URL value.
+    if (/url|website|web.?site/.test(hint)) return 'https://example.com';
     if (/company|organization|org|institution|firm|business|employer|account/.test(hint)) return 'Test Company';
     if (/first.?name|given.?name|fname/.test(hint)) return 'Test';
     if (/last.?name|family.?name|surname|lname/.test(hint)) return 'Run';
@@ -1053,7 +1186,6 @@ export class AiFormFillDomHelper {
     if (/title|subject/.test(hint)) return 'Test Subject';
     if (/product|item|model|part/.test(hint)) return 'Test Product';
     if (/serial|account.?num|customer.?num|id/.test(hint)) return '12345';
-    if (/url|website|web.?site/.test(hint)) return 'https://example.com';
     if (/message|comment|feedback|description|details|notes|inquiry|question|issue/.test(hint)) {
       return 'This is a test inquiry.';
     }
@@ -1079,12 +1211,18 @@ export class AiFormFillDomHelper {
         // form and an Unbounce wrapper form (or other "ghost" duplicate), both
         // will have fields with the same ID. A field counts as filled if ANY
         // visible instance of it has a non-empty value.
+        //
+        // Visibility uses getBoundingClientRect + getComputedStyle (same criteria
+        // as ghost-form resolution) rather than offsetParent, because elements
+        // with position:fixed or position:absolute (common in Marketo/Unbounce)
+        // can have offsetParent===null while still being visually on-screen.
         const byKey = new Map<string, Element[]>();
         for (const el of required) {
           const rect = (el as HTMLElement).getBoundingClientRect();
           if (rect.width === 0 || rect.height === 0) continue;
-          if (!(el as HTMLElement).offsetParent) continue;
           if (rect.left < -200 || rect.top < -200) continue;
+          const cs = window.getComputedStyle(el as HTMLElement);
+          if (cs.visibility === 'hidden' || cs.display === 'none') continue;
 
           const key = (el as HTMLInputElement).id || (el as HTMLInputElement).name || (el as HTMLElement).className || '?';
           if (!byKey.has(key)) byKey.set(key, []);
@@ -1153,7 +1291,20 @@ export class AiFormFillDomHelper {
     try {
       const currentUrl = await this.client.client.url();
       console.log(`[AI-Step] detectSuccess: url="${currentUrl.substring(0, 80)}" preUrl="${preSubmitUrl.substring(0, 80)}"`);
-      if (currentUrl !== preSubmitUrl) return 'success';
+      if (currentUrl !== preSubmitUrl) {
+        // URL changed → strong success signal, but scheduling UI may also have appeared.
+        const schedulingOnRedirect = await this.detectSchedulingFollowup();
+        if (schedulingOnRedirect !== 'none') return 'scheduling_required';
+        return 'success';
+      }
+
+      // Check for scheduling follow-up BEFORE checking success indicators.
+      // On sites like Blvd (Unbounce + Marketo), the form fields vanish and a
+      // LeanData calendar modal appears simultaneously. If we check "fields vanished"
+      // first we would return 'success' and never see the scheduling UI.
+      const schedulingType = (await this.detectSchedulingFollowup()) || 'none';
+      console.log(`[AI-Step] detectSuccess: schedulingType="${schedulingType}"`);
+      if (schedulingType !== 'none') return 'scheduling_required';
 
       const hasSuccessMessage: boolean = await this.client.client.evaluate(() => {
         const text = (document.body as HTMLElement).innerText.toLowerCase();
@@ -1170,13 +1321,17 @@ export class AiFormFillDomHelper {
         const allGone: boolean = await this.client.client.evaluate((selectors: string[]) => {
           return selectors.every(sel => document.querySelector(sel) === null);
         }, filledSelectors) as boolean;
-        if (allGone) return 'success';
+        if (allGone) {
+          // Form fields have vanished — the form was submitted. But scheduling UIs
+          // (e.g. LeanData) can render 500–2000ms after the form disappears. Wait
+          // briefly and check one more time before calling this a plain success.
+          await this.sleep(1500);
+          const schedulingTypeAfterVanish = await this.detectSchedulingFollowup();
+          console.log(`[AI-Step] detectSuccess (post-vanish): schedulingType="${schedulingTypeAfterVanish}"`);
+          if (schedulingTypeAfterVanish !== 'none') return 'scheduling_required';
+          return 'success';
+        }
       }
-
-      // Check whether a scheduling follow-up appeared in-page
-      const schedulingType = await this.detectSchedulingFollowup();
-      console.log(`[AI-Step] detectSuccess: schedulingType="${schedulingType}"`);
-      if (schedulingType !== 'none') return 'scheduling_required';
 
       return 'none';
     } catch (err) {
@@ -1247,9 +1402,10 @@ export class AiFormFillDomHelper {
       }) as boolean;
       if (hasCrossOrigin) return 'cross_origin_iframe';
 
-      // Check for inline scheduling UI — searches both the main frame and any
-      // accessible same-origin iframes (e.g. LeanData renders its calendar
-      // inside a same-origin iframe, making main-frame DOM queries miss it).
+      // Check for inline scheduling UI — first tries the main frame's JavaScript
+      // context (which can also access same-origin iframes via contentDocument),
+      // then falls back to Puppeteer's DevTools frame API which can evaluate in
+      // cross-origin iframes that would throw under browser same-origin restrictions.
       const result = await this.client.client.evaluate(() => {
         const TIME_PATTERN = /^\d{1,2}:\d{2}\s*(am|pm)?$/i;
         const SCHEDULING_PHRASES = [
@@ -1259,9 +1415,12 @@ export class AiFormFillDomHelper {
         ];
 
         function findTimeSlots(root: Document | Element): string[] {
-          // Scan ALL elements (not just leaves) for time-pattern text, to be
-          // robust to accessibility spans or wrapper elements around the text.
-          return Array.from(root.querySelectorAll('*')).filter(el => {
+          // Restrict to interactive / leaf elements — avoids false positives from
+          // widgets (e.g. Navattic product-tour iframes) that embed time-like text
+          // in wrapper divs but expose no actual time-slot buttons.
+          return Array.from(root.querySelectorAll(
+            'button, [role="button"], [role="option"], li, div[tabindex="0"], span[tabindex="0"], a',
+          )).filter(el => {
             const text = (el as HTMLElement).innerText?.trim() || '';
             if (!TIME_PATTERN.test(text)) return false;
             const r = (el as HTMLElement).getBoundingClientRect();
@@ -1274,7 +1433,6 @@ export class AiFormFillDomHelper {
           return SCHEDULING_PHRASES.some(p => text.includes(p));
         }
 
-        // Main frame check — return diagnostic info
         const mainSlots = findTimeSlots(document);
         const mainPhrase = hasSchedulingPhrase(document);
 
@@ -1302,7 +1460,52 @@ export class AiFormFillDomHelper {
       }) as { found: boolean; info: string };
 
       console.log(`[AI-Step] detectSchedulingFollowup: ${result.info}`);
-      return result.found ? 'inline' : 'none';
+      if (result.found) return 'inline';
+
+      // Fallback: use Puppeteer's DevTools frame API to check cross-origin iframes.
+      // page.evaluate() runs in the main frame context where cross-origin
+      // contentDocument access is blocked by the browser. But frame.evaluate()
+      // uses the Chrome DevTools Protocol and can access any frame regardless
+      // of origin — e.g. LeanData embeds its calendar in a routeflows.leandata.com
+      // iframe that is cross-origin and invisible to the JS-level check above.
+      const allFrames: any[] = (this.client.client as any).frames
+        ? (this.client.client as any).frames()
+        : [];
+      for (const frame of allFrames) {
+        try {
+          if (frame === (this.client.client as any).mainFrame()) continue;
+          const frameResult = await (frame as any).evaluate(() => {
+            const TIME_PATTERN = /^\d{1,2}:\d{2}\s*(am|pm)?$/i;
+            const SCHEDULING_PHRASES = [
+              'select an available time', 'choose a time', 'schedule a call',
+              'book a time', 'pick a time', 'select a time', 'choose a date',
+              'schedule a meeting', 'book a meeting', 'pick a date',
+            ];
+            // Restrict to interactive elements (same as findAndClickEarliestSlot)
+            // so product-tour iframes (Navattic etc.) with incidental time-pattern
+            // text in wrapper divs are not mistaken for scheduling UIs.
+            const slots = Array.from(document.querySelectorAll(
+              'button, [role="button"], [role="option"], li, div[tabindex="0"], span[tabindex="0"], a',
+            )).filter((el: Element) => {
+              const text = (el as HTMLElement).innerText?.trim() || '';
+              if (!TIME_PATTERN.test(text)) return false;
+              const r = (el as HTMLElement).getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            }).length;
+            const phrase = SCHEDULING_PHRASES.some(p =>
+              (document.body as HTMLElement)?.innerText?.toLowerCase().includes(p),
+            );
+            return { slots, phrase, url: window.location.href.substring(0, 80) };
+          }) as { slots: number; phrase: boolean; url: string };
+
+          if (frameResult.slots >= 2 || frameResult.phrase) {
+            console.log(`[AI-Step] detectSchedulingFollowup: found in cross-origin frame "${frameResult.url}" (slots=${frameResult.slots} phrase=${frameResult.phrase})`);
+            return 'inline';
+          }
+        } catch (_) { /* frame may be detached or navigating */ }
+      }
+
+      return 'none';
     } catch (err) {
       console.log(`[AI-Step] detectSchedulingFollowup threw: ${err}`);
       return 'none';
@@ -1340,8 +1543,11 @@ export class AiFormFillDomHelper {
 
       if (slotResult.clicked) {
         console.log(`[AI-Step] Scheduling: clicked time slot "${slotResult.slotText}"`);
-        await this.sleep(1500);
-        await this.handleSchedulingConfirmation(fieldOverrides);
+        // Wait for the "Scheduling Information" form to fully render.
+        // LeanData's React app shows skeleton/placeholder elements first, then
+        // replaces them with real inputs after hydration. 5s covers the transition.
+        await this.sleep(5000);
+        await this.handleSchedulingConfirmation(fieldOverrides, slotResult.ctx);
         if (await this.detectSchedulingSuccess()) {
           return { success: true, slotText: slotResult.slotText };
         }
@@ -1384,10 +1590,37 @@ export class AiFormFillDomHelper {
     };
   }
 
-  private async findAndClickEarliestSlot(): Promise<{ clicked: boolean; slotText?: string }> {
+  /**
+   * Find and click the earliest available time slot in a scheduling UI.
+   * Checks the main frame first, then iterates all Puppeteer frames so that
+   * cross-origin scheduling iframes (e.g. LeanData, Chili Piper) are handled.
+   * Returns the Puppeteer frame/page context where the slot was clicked so that
+   * `handleSchedulingConfirmation` can target the same frame directly.
+   */
+  private async findAndClickEarliestSlot(): Promise<{ clicked: boolean; slotText?: string; ctx?: any }> {
+    const contexts: any[] = [this.client.client];
+    try {
+      const allFrames: any[] = (this.client.client as any).frames
+        ? (this.client.client as any).frames()
+        : [];
+      for (const frame of allFrames) {
+        if (frame !== (this.client.client as any).mainFrame()) contexts.push(frame);
+      }
+    } catch (_) {}
+
+    for (const ctx of contexts) {
+      try {
+        const result = await this.findAndClickEarliestSlotInContext(ctx);
+        if (result.clicked) return { ...result, ctx };
+      } catch (_) {}
+    }
+    return { clicked: false };
+  }
+
+  private async findAndClickEarliestSlotInContext(ctx: any): Promise<{ clicked: boolean; slotText?: string }> {
     try {
       const uid = `__ai-step-slot-${Date.now()}`;
-      const slotInfo = await this.client.client.evaluate((uniqueId: string) => {
+      const slotInfo = await ctx.evaluate((uniqueId: string) => {
         const TIME_PATTERN = /^\d{1,2}:\d{2}\s*(am|pm)?$/i;
         const DISABLED_CLASSES = ['disabled', 'unavailable', 'booked', 'past', 'inactive', 'not-available', 'grayed'];
 
@@ -1432,8 +1665,8 @@ export class AiFormFillDomHelper {
 
       if (!slotInfo.found || !slotInfo.uid) return { clicked: false };
 
-      // Click via JS to avoid visibility restrictions
-      await this.client.client.evaluate((id: string) => {
+      // Click via JS within the same frame context
+      await ctx.evaluate((id: string) => {
         const el = document.querySelector(`[data-ai-step-target="${id}"]`) as HTMLElement | null;
         if (el) { el.click(); el.removeAttribute('data-ai-step-target'); }
       }, slotInfo.uid);
@@ -1445,92 +1678,370 @@ export class AiFormFillDomHelper {
   }
 
   private async clickEarliestAvailableDate(): Promise<boolean> {
+    const contexts: any[] = [this.client.client];
     try {
-      return await this.client.client.evaluate(() => {
-        const DAY_PATTERN = /^([1-9]|[12]\d|3[01])$/;
-        const DISABLED_CLASSES = ['disabled', 'unavailable', 'past', 'empty', 'inactive', 'grayed'];
+      const allFrames: any[] = (this.client.client as any).frames
+        ? (this.client.client as any).frames()
+        : [];
+      for (const frame of allFrames) {
+        if (frame !== (this.client.client as any).mainFrame()) contexts.push(frame);
+      }
+    } catch (_) {}
 
-        const isDisabled = (el: Element) => {
-          if ((el as HTMLElement).getAttribute('aria-disabled') === 'true') return true;
-          if ((el as HTMLElement).getAttribute('disabled') !== null) return true;
-          const cls = (el as HTMLElement).className.toLowerCase();
-          return DISABLED_CLASSES.some(c => cls.includes(c));
-        };
+    for (const ctx of contexts) {
+      try {
+        const clicked = await ctx.evaluate(() => {
+          const DAY_PATTERN = /^([1-9]|[12]\d|3[01])$/;
+          const DISABLED_CLASSES = ['disabled', 'unavailable', 'past', 'empty', 'inactive', 'grayed'];
 
-        const isVisible = (el: Element) => {
-          const r = (el as HTMLElement).getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
+          const isDisabled = (el: Element) => {
+            if ((el as HTMLElement).getAttribute('aria-disabled') === 'true') return true;
+            if ((el as HTMLElement).getAttribute('disabled') !== null) return true;
+            const cls = (el as HTMLElement).className.toLowerCase();
+            return DISABLED_CLASSES.some(c => cls.includes(c));
+          };
 
-        const daySlots = Array.from(document.querySelectorAll(
-          '[role="button"], [role="gridcell"], button, td, div[tabindex="0"]',
-        )).filter(el => {
-          const text = (el as HTMLElement).innerText?.trim() || '';
-          return DAY_PATTERN.test(text) && isVisible(el) && !isDisabled(el);
-        });
+          const isVisible = (el: Element) => {
+            const r = (el as HTMLElement).getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
 
-        if (daySlots.length === 0) return false;
+          const daySlots = Array.from(document.querySelectorAll(
+            '[role="button"], [role="gridcell"], button, td, div[tabindex="0"]',
+          )).filter(el => {
+            const text = (el as HTMLElement).innerText?.trim() || '';
+            return DAY_PATTERN.test(text) && isVisible(el) && !isDisabled(el);
+          });
 
-        daySlots.sort((a, b) =>
-          parseInt((a as HTMLElement).innerText?.trim() || '99') -
-          parseInt((b as HTMLElement).innerText?.trim() || '99'),
-        );
+          if (daySlots.length === 0) return false;
 
-        (daySlots[0] as HTMLElement).click();
-        return true;
-      }) as boolean;
-    } catch (_) {
-      return false;
+          daySlots.sort((a, b) =>
+            parseInt((a as HTMLElement).innerText?.trim() || '99') -
+            parseInt((b as HTMLElement).innerText?.trim() || '99'),
+          );
+
+          (daySlots[0] as HTMLElement).click();
+          return true;
+        }) as boolean;
+        if (clicked) return true;
+      } catch (_) {}
     }
+    return false;
   }
 
-  private async handleSchedulingConfirmation(fieldOverrides: Record<string, string>): Promise<void> {
+  /**
+   * After clicking a time slot, handles the scheduling confirmation form that
+   * may appear (e.g. LeanData "Scheduling Information" with name/company/email).
+   *
+   * For each frame (including cross-origin scheduling iframes):
+   *  1. Collect empty required text inputs and their label text.
+   *  2. Fill each with the best value: fieldOverride → dummy inferred from label.
+   *  3. Click the confirm / "Schedule Meeting" button.
+   */
+  /**
+   * Fill the "Scheduling Information" form that appears after clicking a time slot,
+   * then click the confirmation button.
+   *
+   * @param fieldOverrides - values to override inferred dummy values
+   * @param slotCtx        - the Puppeteer frame/page where the slot was clicked (when
+   *                         known, this frame is checked first so we don't waste time
+   *                         trying to fill the now-hidden main-page form)
+   */
+  private async handleSchedulingConfirmation(
+    fieldOverrides: Record<string, string>,
+    slotCtx?: any,
+  ): Promise<void> {
     try {
-      await this.sleep(1500);
+      const CONFIRM_TEXTS = [
+        'schedule meeting', 'confirm', 'schedule', 'book it', 'reserve',
+        'submit', 'done', 'book appointment', 'next',
+      ];
 
-      const CONFIRM_TEXTS = ['confirm', 'schedule', 'book it', 'reserve', 'submit', 'done', 'next', 'book appointment'];
-      const confirmClicked: boolean = await this.client.client.evaluate((texts: string[]) => {
-        const isVisible = (el: Element) => {
-          const r = (el as HTMLElement).getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
-        const buttons = Array.from(document.querySelectorAll(
-          'button, [role="button"], input[type="submit"]',
-        )).filter(isVisible);
+      // Build context list. If we know which frame had the slot, try it first.
+      // Then fall back to the remaining frames.
+      const allFrames: any[] = [];
+      try {
+        const frames: any[] = (this.client.client as any).frames
+          ? (this.client.client as any).frames()
+          : [];
+        allFrames.push(...frames);
+      } catch (_) {}
 
-        const match = buttons.find(el => {
-          const text = ((el as HTMLElement).innerText || (el as HTMLInputElement).value || '').trim().toLowerCase();
-          return texts.some(t => text === t || text.startsWith(t));
-        });
-        if (match) { (match as HTMLElement).click(); return true; }
-        return false;
-      }, CONFIRM_TEXTS) as boolean;
+      const contexts: any[] = [];
+      if (slotCtx) contexts.push(slotCtx);
+      // Add main frame and other sub-frames only if not already included.
+      const alreadyAdded = new Set(contexts);
+      for (const f of [this.client.client, ...allFrames]) {
+        if (!alreadyAdded.has(f)) { contexts.push(f); alreadyAdded.add(f); }
+      }
 
-      if (confirmClicked) {
-        console.log(`[AI-Step] Scheduling: clicked confirmation button`);
-        await this.sleep(1500);
+      for (const ctx of contexts) {
+        try {
+          let ctxUrl = 'main';
+          try { ctxUrl = await ctx.evaluate(() => window.location.href) as string; } catch (_) {}
+          console.log(`[AI-Step] Scheduling confirmation: checking context "${ctxUrl.substring(0, 100)}"`);
 
-        // Some scheduling UIs ask for name/email again in the confirmation step
-        await this.fillEmptyRequiredInputs(fieldOverrides);
+          // For the frame where the slot was clicked, use a broad selector because
+          // scheduling widgets (LeanData, Chili Piper) are React SPAs that don't
+          // wrap inputs in <form> and don't use the [required] attribute.
+          // For all other frames keep a narrow [required]-only selector to avoid
+          // matching search boxes, newsletter inputs, etc.
+          const isSlotFrame = slotCtx && ctx === slotCtx;
+
+          // Step 1: Find text inputs in this context.
+          // For the slot frame (broadScan=true), LeanData's React app shows skeleton
+          // placeholder elements first, then replaces them with real inputs during
+          // hydration. If we only see skeleton-named inputs, wait and retry.
+          type ScannedInput = { id: string; name: string; selector: string; label: string; currentValue: string };
+          const scanForInputs = (broadScan: boolean) => ctx.evaluate((bs: boolean) => {
+            const TEXT_TYPES = new Set(['text', 'email', 'tel', 'number', 'url', 'search', '']);
+
+            function getLabelText(el: HTMLElement): string {
+              const id = el.id;
+              if (id) {
+                const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`) as HTMLElement | null;
+                if (lbl) return (lbl.innerText || lbl.textContent || '').trim();
+              }
+              let p: Element | null = el.parentElement;
+              while (p && p !== document.body) {
+                if (p.tagName === 'LABEL') return ((p as HTMLElement).innerText || '').trim();
+                const sibLbl = p.querySelector('label');
+                if (sibLbl) return ((sibLbl as HTMLElement).innerText || '').trim();
+                p = p.parentElement;
+              }
+              return el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+            }
+
+            const baseSelector = 'input[required], input[aria-required="true"], textarea[required]';
+            // Broad selector catches inputs NOT inside <form> with no required attribute
+            // (common in React scheduling UIs like LeanData).
+            const broadSelector = baseSelector + ', input[type="text"], input[type="email"], ' +
+              'input[type="tel"], input[type="url"], input[type="number"], input:not([type])';
+
+            const seen = new Set<string>();
+            const results: Array<{ id: string; name: string; selector: string; label: string; currentValue: string }> = [];
+            // Collect ALL matching inputs so we can build positional selectors for
+            // inputs that have no id or name (common in React SPAs like LeanData).
+            const allMatchingInputs = Array.from(document.querySelectorAll(
+              bs ? broadSelector : baseSelector,
+            )) as HTMLInputElement[];
+            for (let idx = 0; idx < allMatchingInputs.length; idx++) {
+              const el = allMatchingInputs[idx];
+              // Use offsetWidth/offsetHeight as primary dimension check — these reflect
+              // layout dimensions regardless of scroll position within the iframe.
+              // Fall back to getBoundingClientRect if offset dimensions are unavailable.
+              const hasSize = el.offsetWidth > 0 || el.offsetHeight > 0 ||
+                (() => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })();
+              if (!hasSize) continue;
+              const type = (el.type || '').toLowerCase();
+              if (!TEXT_TYPES.has(type)) continue;
+              // For the slot frame (broadScan=true), include ALL visible text inputs
+              // regardless of current value — LeanData pre-fills fields from the
+              // initial form data, so the DOM value can be non-empty even if the field
+              // visually appears blank or needs overwriting.
+              // For other frames, only include truly empty fields.
+              if (!bs && (el.value || '').trim() !== '') continue;
+              if (el.hidden || el.disabled) continue;
+              const style = window.getComputedStyle(el);
+              if (style.display === 'none' || style.visibility === 'hidden') continue;
+              const id = el.id || '';
+              const name = el.name || '';
+              // Build best available selector. LeanData React inputs often have NO id
+              // or name — fall back to aria-label, placeholder, then a positional
+              // data attribute we embed so we can re-target the element later.
+              const ariaLabel = el.getAttribute('aria-label') || '';
+              const placeholder = el.getAttribute('placeholder') || '';
+              let selector = '';
+              if (id) {
+                selector = `#${CSS.escape(id)}`;
+              } else if (name) {
+                selector = `[name="${CSS.escape(name)}"]`;
+              } else if (ariaLabel) {
+                selector = `input[aria-label="${CSS.escape(ariaLabel)}"]`;
+              } else if (placeholder) {
+                selector = `input[placeholder="${CSS.escape(placeholder)}"]`;
+              } else {
+                // Last resort: embed a unique data attribute on the element so we
+                // can retrieve it by that attribute during the fill step.
+                const key = `ld-fill-${idx}`;
+                el.setAttribute('data-ld-fill-key', key);
+                selector = `[data-ld-fill-key="${key}"]`;
+              }
+              if (!selector || seen.has(selector)) continue;
+              seen.add(selector);
+              // Derive a human-readable label for value inference.
+              const label = getLabelText(el) || ariaLabel || placeholder;
+              results.push({ id, name, selector, label, currentValue: (el.value || '') });
+            }
+            return results;
+          }, broadScan) as Promise<ScannedInput[]>;
+
+          let emptyInputs: ScannedInput[] = await scanForInputs(!!isSlotFrame);
+
+          // If the slot frame only returned skeleton placeholders, wait for React
+          // hydration to finish and rescan (up to 2 extra attempts × 2s each).
+          if (isSlotFrame) {
+            const isSkeleton = (f: ScannedInput) => f.name.includes('skeleton') || f.id.includes('skeleton');
+            for (let r = 0; r < 2 && emptyInputs.length > 0 && emptyInputs.every(isSkeleton); r++) {
+              console.log(`[AI-Step] Scheduling confirmation: only skeleton inputs found (retry ${r + 1}) — waiting for React hydration`);
+              await this.sleep(2000);
+              emptyInputs = await scanForInputs(true);
+            }
+
+          }
+
+          console.log(`[AI-Step] Scheduling confirmation: found ${emptyInputs.length} field(s) in context (broadScan=${!!isSlotFrame})`);
+
+          // Step 2: Fill each field.
+          let fillSucceeded = 0;
+          let fillAttempted = 0;
+          for (const field of emptyInputs) {
+            const overrideValue =
+              fieldOverrides[field.id] ||
+              fieldOverrides[field.name] ||
+              fieldOverrides[field.selector] ||
+              Object.entries(fieldOverrides).find(([k]) =>
+                field.label.toLowerCase().includes(k.toLowerCase()) ||
+                field.id.toLowerCase().includes(k.toLowerCase()),
+              )?.[1];
+
+            const value = overrideValue || this.inferDummyValue(field.id, field.name, field.label, 'input');
+
+            // When broadScan is true (slot frame), skip fields already containing
+            // exactly the right value so we don't needlessly re-type them.
+            if (isSlotFrame && (field.currentValue || '').trim() === value.trim()) {
+              console.log(`[AI-Step] Scheduling confirmation: skipping "${field.selector}" — already has correct value`);
+              fillSucceeded++;
+              continue;
+            }
+
+            console.log(`[AI-Step] Scheduling confirmation: filling "${field.selector}" (label: "${field.label}") → "${value}"`);
+            fillAttempted++;
+
+            try {
+              // Clear using the native property setter so frameworks (React/Vue)
+              // see a proper change event.
+              await ctx.evaluate((sel: string) => {
+                const el = document.querySelector(sel) as HTMLInputElement | null;
+                if (!el) return;
+                const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                if (nativeSetter) nativeSetter.call(el, ''); else el.value = '';
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true }));
+              }, field.selector);
+
+              // frame.type() simulates real keyboard events (reliable for React).
+              // If the element has been replaced by a re-render since we scanned,
+              // type() will throw; fall back to an evaluate-based native-setter fill.
+              try {
+                await ctx.type(field.selector, value);
+              } catch (_typeErr) {
+                await ctx.evaluate((sel: string, val: string) => {
+                  const el = document.querySelector(sel) as HTMLInputElement | null;
+                  if (!el) return;
+                  const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                  if (nativeSetter) nativeSetter.call(el, val); else el.value = val;
+                  el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                }, field.selector, value);
+              }
+
+              const postFill = await ctx.evaluate((sel: string) => {
+                const el = document.querySelector(sel) as HTMLInputElement | null;
+                return el ? el.value : '__not_found__';
+              }, field.selector) as string;
+
+              if (postFill === '__not_found__') {
+                console.log(`[AI-Step] Scheduling confirmation: element "${field.selector}" disappeared during fill (React re-render)`);
+              } else if (postFill.trim() !== '') {
+                fillSucceeded++;
+                console.log(`[AI-Step] Scheduling confirmation: post-fill "${field.selector}" = "${postFill.substring(0, 60)}" ✓`);
+              } else {
+                console.log(`[AI-Step] Scheduling confirmation: post-fill "${field.selector}" = "" (fill did not stick)`);
+              }
+            } catch (fillErr) {
+              console.log(`[AI-Step] Scheduling confirmation: fill FAILED for "${field.selector}": ${fillErr}`);
+            }
+          }
+
+          // Skip clicking the confirm button only for NON-slot frames where ALL
+          // fills failed to stick — this catches the main-page Marketo form case
+          // where Marketo JS resets every value immediately after typing.
+          // For the slot frame itself, always proceed to the confirm click even if
+          // some individual fills failed (e.g. phone skeleton element replaced by
+          // React re-render).
+          if (!isSlotFrame && fillAttempted > 0 && fillSucceeded === 0) {
+            console.log(`[AI-Step] Scheduling confirmation: skipping confirm click — no fills stuck in context "${ctxUrl.substring(0, 60)}"`);
+            continue;
+          }
+
+          // Step 3: Click the confirmation/submit button.
+          const clicked: boolean = await ctx.evaluate((texts: string[]) => {
+            const isVisible = (el: Element) => {
+              const r = (el as HTMLElement).getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            };
+            const buttons = Array.from(document.querySelectorAll(
+              'button, [role="button"], input[type="submit"]',
+            )).filter(isVisible);
+
+            buttons.sort((a, b) => {
+              const ta = ((a as HTMLElement).innerText || (a as HTMLInputElement).value || '').trim().toLowerCase();
+              const tb = ((b as HTMLElement).innerText || (b as HTMLInputElement).value || '').trim().toLowerCase();
+              const scoreA = texts.findIndex(t => ta === t || ta.startsWith(t));
+              const scoreB = texts.findIndex(t => tb === t || tb.startsWith(t));
+              if (scoreA !== scoreB) return scoreA - scoreB;
+              return tb.length - ta.length;
+            });
+
+            const match = buttons.find(el => {
+              const text = ((el as HTMLElement).innerText || (el as HTMLInputElement).value || '').trim().toLowerCase();
+              return texts.some(t => text === t || text.startsWith(t));
+            });
+            if (match) { (match as HTMLElement).click(); return true; }
+            return false;
+          }, CONFIRM_TEXTS) as boolean;
+
+          if (clicked) {
+            console.log(`[AI-Step] Scheduling: clicked confirmation button in context "${ctxUrl.substring(0, 100)}"`);
+            await this.sleep(1500);
+            break;
+          } else {
+            console.log(`[AI-Step] Scheduling confirmation: no confirm button found in context "${ctxUrl.substring(0, 100)}"`);
+          }
+        } catch (ctxErr) {
+          console.log(`[AI-Step] Scheduling confirmation: context error: ${ctxErr}`);
+        }
       }
     } catch (_) {}
   }
 
   private async detectSchedulingSuccess(): Promise<boolean> {
-    try {
-      const text: string = await this.client.client.evaluate(() =>
-        (document.body as HTMLElement).innerText.toLowerCase(),
-      ) as string;
+    const SUCCESS_PHRASES = [
+      'confirmed', 'you\'re all set', 'see you', 'check your email',
+      'event scheduled', 'meeting booked', 'scheduled', 'booking confirmed',
+      'appointment confirmed', 'you\'re scheduled', 'you are scheduled',
+      'we\'ll see you', 'your meeting', 'invite sent', 'calendar invite',
+      'booking complete', 'all done',
+    ];
 
-      return [
-        'confirmed', 'you\'re all set', 'see you', 'check your email',
-        'event scheduled', 'meeting booked', 'scheduled', 'booking confirmed',
-        'appointment confirmed', 'you\'re scheduled', 'you are scheduled',
-        'we\'ll see you', 'your meeting', 'invite sent', 'calendar invite',
-        'booking complete', 'all done',
-      ].some(p => text.includes(p));
-    } catch (_) {
-      return false;
+    const contexts: any[] = [this.client.client];
+    try {
+      const allFrames: any[] = (this.client.client as any).frames
+        ? (this.client.client as any).frames()
+        : [];
+      for (const frame of allFrames) {
+        if (frame !== (this.client.client as any).mainFrame()) contexts.push(frame);
+      }
+    } catch (_) {}
+
+    for (const ctx of contexts) {
+      try {
+        const text: string = await ctx.evaluate(() =>
+          (document.body as HTMLElement).innerText.toLowerCase(),
+        ) as string;
+        if (SUCCESS_PHRASES.some(p => text.includes(p))) return true;
+      } catch (_) {}
     }
+    return false;
   }
 }
