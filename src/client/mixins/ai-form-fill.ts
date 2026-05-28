@@ -789,62 +789,46 @@ export class AiFormFillDomHelper {
             }
           }
 
-          // For text-type inputs, use an atomic select-all + insertText approach.
-          // This is more reliable than clear-then-type across React, Marketo, and other
-          // form frameworks because it:
-          //   1. Is a single DOM operation — no gap where form JS can restore old value
-          //   2. Fires a proper 'input' event with the NEW value (not an empty clear event
-          //      that can trigger Marketo to reset state)
-          //   3. Works with React (React reads event.target.value on 'input') and Marketo
-          // If execCommand is unavailable (very rare in Chromium), we fall through to
-          // the fillOutField path which uses Puppeteer's page.type() as a fallback.
-          let textFillHandled = false;
+          // For text-type inputs: skip if the current DOM value already matches
+          // the desired value (prevents concatenation on retry attempts), or clear
+          // the field first if the value differs so that fillOutField.type() replaces
+          // rather than appends.
+          // NOTE: uses this.client.client (puppeteer page) because ___currentFrame is
+          // stored on the puppeteer page, not on the web driver wrapper (this.client).
           if (action.inputType !== 'select' &&
               action.inputType !== 'checkbox' && action.inputType !== 'radio') {
             try {
-              textFillHandled = await (this.client as any)['___currentFrame'].evaluate(
-                (sel: string, val: string) => {
+              const checkResult = await (this.client as any).client.evaluate(
+                (sel: string, wantedVal: string) => {
                   const el = (document as Document).querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
-                  if (!el) return false;
-                  el.focus();
-                  // selectAll within the focused input, then replace selection with val
-                  (document as Document).execCommand('selectAll', false, '');
-                  const ok = (document as Document).execCommand('insertText', false, val);
-                  // execCommand returns false when not supported; verify the value was set
-                  return ok && ((el as HTMLInputElement).value === val || (el as HTMLTextAreaElement).value === val);
+                  if (!el) return 'notfound';
+                  const cur = (el as HTMLInputElement).value ?? '';
+                  if (cur.trim() === wantedVal.trim()) return 'correct';
+                  // Field has a different value — clear it via the native property
+                  // setter (no events) so that the subsequent type() call writes a
+                  // fresh value instead of appending to the existing one.
+                  if (cur !== '') {
+                    const proto = el instanceof HTMLTextAreaElement
+                      ? window.HTMLTextAreaElement.prototype
+                      : window.HTMLInputElement.prototype;
+                    const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    if (nativeSetter) nativeSetter.call(el, ''); else el.value = '';
+                  }
+                  return 'cleared';
                 },
                 activeSelector,
                 fillValue,
-              ) as boolean;
+              ) as string;
+
+              if (checkResult === 'correct') {
+                console.log(`[AI-Step] [${phase}] Skipping "${activeSelector}" — already has correct value`);
+                if (action.waitAfter && action.waitAfter > 0) await this.sleep(action.waitAfter);
+                continue;
+              }
             } catch (_) {}
           }
 
-          if (!textFillHandled) {
-            // Fallback: native-setter clear + fillOutField (handles selects, checkboxes,
-            // radios, and any text inputs where execCommand was unavailable).
-            if (action.inputType !== 'checkbox' && action.inputType !== 'radio' &&
-                action.inputType !== 'select') {
-              // Clear with native property setter (bypasses React's controlled-input shim).
-              // We do NOT dispatch events on the empty value to avoid triggering Marketo's
-              // field-reset logic; the subsequent type() events are sufficient.
-              try {
-                await (this.client as any)['___currentFrame'].evaluate((sel: string) => {
-                  const el = (document as Document).querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
-                  if (!el) return;
-                  const proto = el instanceof HTMLTextAreaElement
-                    ? window.HTMLTextAreaElement.prototype
-                    : window.HTMLInputElement.prototype;
-                  const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                  if (nativeSetter) {
-                    nativeSetter.call(el, '');
-                  } else {
-                    el.value = '';
-                  }
-                }, activeSelector);
-              } catch (_) {}
-            }
-            await this.client.fillOutField(activeSelector, fillValue);
-          }
+          await this.client.fillOutField(activeSelector, fillValue);
 
           if (action.inputType === 'select') {
             try {
